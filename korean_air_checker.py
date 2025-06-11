@@ -89,7 +89,7 @@ def human_like_click(driver, element):
     random_delay(0.5, 1.0)
 
 def safe_find_and_click(driver, selectors, timeout=10, description=""):
-    """여러 선택자를 시도하여 안전하게 요소를 찾고 클릭합니다."""
+    """여러 선택자를 시도하여 안전하게 요소를 찾고 조작합니다. (수정된 버전)"""
     wait = WebDriverWait(driver, timeout)
     
     for i, selector_info in enumerate(selectors):
@@ -98,21 +98,31 @@ def safe_find_and_click(driver, selectors, timeout=10, description=""):
         method = selector_info.get("method", "click")  # click, js_click, send_keys
         
         try:
-            logging.debug(f"{description} - 시도 {i+1}: {selector}")
+            logging.debug(f"{description} - 시도 {i+1}: {selector} (방법: {method})")
             
-            if method == "send_keys":
+            element = None
+            # 1. 조작 유형에 따라 최적의 대기 조건으로 변경
+            if method == "click":
+                # 일반 클릭은 '클릭 가능' 상태까지 대기
+                element = wait.until(EC.element_to_be_clickable((by_type, selector)))
+            else:
+                # js_click, send_keys는 '요소 존재'만으로 충분하므로 더 안정적임
                 element = wait.until(EC.presence_of_element_located((by_type, selector)))
+
+            # 2. 실제 조작 수행
+            if method == "send_keys":
                 value = selector_info.get("value", "")
                 element.clear()
-                element.send_keys(value)
-            else:
-                element = wait.until(EC.element_to_be_clickable((by_type, selector)))
-                if method == "js_click":
-                    driver.execute_script("arguments[0].click();", element)
-                else:
-                    human_like_click(driver, element)
+                # 안정성을 위해 한 글자씩 입력
+                for char in value:
+                    element.send_keys(char)
+                    random_delay(0.05, 0.1) # 각 글자 입력 후 아주 짧은 딜레이
+            elif method == "js_click":
+                driver.execute_script("arguments[0].click();", element)
+            else: # "click"
+                human_like_click(driver, element)
             
-            logging.info(f"{description} 성공: {selector}")
+            logging.info(f"✅ {description} 성공: {selector}")
             return True
             
         except TimeoutException:
@@ -122,7 +132,7 @@ def safe_find_and_click(driver, selectors, timeout=10, description=""):
             logging.debug(f"{description} - 선택자 {i+1} 오류: {e}")
             continue
     
-    logging.error(f"{description} - 모든 선택자 시도 실패")
+    logging.error(f"❌ {description} - 모든 선택자 시도 실패")
     return False
 
 def init_driver(use_uc=True) -> webdriver.Chrome:
@@ -191,28 +201,50 @@ def save_cookies(driver: webdriver.Chrome):
         logging.error(f"쿠키 저장 실패: {e}")
 
 def is_logged_in(driver: webdriver.Chrome) -> bool:
-    """현재 로그인 상태인지 확인합니다."""
+    """로그인 상태 확인 함수 (더 강화된 버전)"""
     try:
-        # 여러 가지 로그인 상태 확인 방법
+        # 더 다양한 로그인 상태 확인 방법
         login_indicators = [
+            # 로그아웃 버튼/링크
             (By.PARTIAL_LINK_TEXT, "로그아웃"),
             (By.CSS_SELECTOR, "a[href*='logout']"),
             (By.CSS_SELECTOR, ".header-util__link--logout"),
             (By.XPATH, "//a[contains(text(), '로그아웃')]"),
+            (By.XPATH, "//a[contains(@href, 'logout')]"),
+            
+            # 회원 정보 관련
             (By.CSS_SELECTOR, ".member-info"),
-            (By.CSS_SELECTOR, ".user-name")
+            (By.CSS_SELECTOR, ".user-name"),
+            (By.CSS_SELECTOR, ".header-member"),
+            (By.CSS_SELECTOR, ".login-user"),
+            
+            # 마이페이지 관련
+            (By.PARTIAL_LINK_TEXT, "마이페이지"),
+            (By.CSS_SELECTOR, "a[href*='mypage']"),
+            (By.XPATH, "//a[contains(text(), '마이페이지')]"),
+            
+            # 회원 등급 정보
+            (By.CSS_SELECTOR, ".member-grade"),
+            (By.CSS_SELECTOR, ".user-grade"),
         ]
         
         for by_type, selector in login_indicators:
             try:
-                element = WebDriverWait(driver, 3).until(EC.presence_of_element_located((by_type, selector)))
-                if element.is_displayed():
-                    logging.debug(f"로그인 상태 확인됨: {selector}")
-                    return True
+                elements = WebDriverWait(driver, 3).until(
+                    EC.presence_of_all_elements_located((by_type, selector))
+                )
+                for element in elements:
+                    if element.is_displayed():
+                        logging.debug(f"로그인 상태 확인됨: {selector}")
+                        return True
             except TimeoutException:
+                continue
+            except Exception as e:
+                logging.debug(f"로그인 상태 확인 중 오류: {e}")
                 continue
         
         return False
+        
     except Exception as e:
         logging.error(f"로그인 상태 확인 중 오류: {e}")
         return False
@@ -261,70 +293,156 @@ def load_cookies(driver: webdriver.Chrome) -> bool:
     reraise=True
 )
 def do_korean_air_login(driver: webdriver.Chrome, user_id: str, password: str) -> bool:
-    """새로운 로그인을 수행합니다."""
+    """완전한 대한항공 로그인 함수 (모든 수정사항 반영)"""
     logging.info("대한항공 로그인을 시도합니다.")
     
     try:
-        # 대한항공 메인 페이지로 이동
-        driver.get(f"{BASE_URL}/kr/ko")
+        # 1. 메인 페이지로 이동
+        main_url = f"{BASE_URL}/kr/ko"
+        logging.info(f"메인 페이지로 이동: {main_url}")
+        driver.get(main_url)
+        
+        # 페이지 로드 완료까지 충분히 대기
+        WebDriverWait(driver, 30).until(
+            lambda d: d.execute_script("return document.readyState") == "complete"
+        )
         random_delay(3, 5)
         
-        # 페이지 로드 완료 대기
-        WebDriverWait(driver, 20).until(
-            lambda d: d.execute_script("return document.readyState") == "complete"
-        )
+        # 현재 URL 확인 (공지사항 페이지로 리다이렉트되었는지 체크)
+        current_url = driver.current_url
+        logging.info(f"현재 URL: {current_url}")
         
-        # 1. 쿠키 동의 처리 (여러 선택자 시도)
-        cookie_selectors = [
-            {"by": By.ID, "selector": "cookie-consent-layer-accept-all", "method": "js_click"},
-            {"by": By.CSS_SELECTOR, "selector": "button[data-name='cookie-accept-all']", "method": "js_click"},
-            {"by": By.CSS_SELECTOR, "selector": ".cookie-accept-all", "method": "js_click"},
-            {"by": By.XPATH, "selector": "//button[contains(text(), '모두 동의')]", "method": "js_click"},
-            {"by": By.XPATH, "selector": "//button[contains(text(), '동의')]", "method": "js_click"}
-        ]
-        
-        if safe_find_and_click(driver, cookie_selectors, timeout=10, description="쿠키 동의"):
-            random_delay(1, 2)
-        else:
-            logging.info("쿠키 동의 팝업이 없거나 이미 동의했습니다.")
-        
-        # 2. 로그인 페이지로 이동 (여러 선택자 시도)
-        login_selectors = [
-            {"by": By.CSS_SELECTOR, "selector": "a.header-util__link--login", "method": "js_click"},
-            {"by": By.CSS_SELECTOR, "selector": ".header-util__link--login", "method": "js_click"},
-            {"by": By.XPATH, "selector": "//a[contains(text(), '로그인')]", "method": "js_click"},
-            {"by": By.CSS_SELECTOR, "selector": "a[href*='login']", "method": "js_click"},
-            {"by": By.PARTIAL_LINK_TEXT, "selector": "로그인", "method": "click"}
-        ]
-        
-        if not safe_find_and_click(driver, login_selectors, timeout=15, description="로그인 페이지 이동"):
-            # 직접 로그인 페이지로 이동 시도
-            logging.info("로그인 버튼을 찾지 못했습니다. 직접 로그인 페이지로 이동합니다.")
-            driver.get(f"{BASE_URL}/kr/ko/login")
+        if "notice" in current_url or "popup" in current_url:
+            logging.warning("공지사항 또는 팝업 페이지로 리다이렉트되었습니다. 메인 페이지로 재이동합니다.")
+            driver.get(main_url)
             random_delay(3, 5)
+
+        # 2. 모든 팝업 처리 (쿠키 포함)
+        logging.info("페이지 팝업 전체 점검을 시작합니다.")
+        check_and_handle_popups(driver)
+
+        # 3. 로그인 버튼 찾기 (실제 HTML 구조 기반)
+        logging.info("로그인 버튼을 찾습니다.")
         
-        # 로그인 페이지 로드 완료 대기
+        # 실제 사이트 구조에 맞는 정확한 선택자들
+        login_selectors = [
+            # 제공받은 정확한 선택자 (최우선)
+            {"by": By.CSS_SELECTOR, "selector": "li.headers__utils--item.-login[data-toggle='login']", "method": "click"},
+            {"by": By.CSS_SELECTOR, "selector": "li[data-toggle='login'] kc-button", "method": "click"},
+            {"by": By.CSS_SELECTOR, "selector": "kc-button.login-btn", "method": "click"},
+            {"by": By.CSS_SELECTOR, "selector": ".headers__utils--item.-login", "method": "click"},
+            
+            # JavaScript 클릭 버전 (더 안정적)
+            {"by": By.CSS_SELECTOR, "selector": "li.headers__utils--item.-login[data-toggle='login']", "method": "js_click"},
+            {"by": By.CSS_SELECTOR, "selector": "li[data-toggle='login'] kc-button", "method": "js_click"},
+            {"by": By.CSS_SELECTOR, "selector": "kc-button.login-btn", "method": "js_click"},
+            
+            # XPath 버전
+            {"by": By.XPATH, "selector": "//li[@class='headers__utils--item -login'][@data-toggle='login']", "method": "click"},
+            {"by": By.XPATH, "selector": "//li[@data-toggle='login']//kc-button", "method": "click"},
+            {"by": By.XPATH, "selector": "//kc-button[contains(@class, 'login-btn')]", "method": "click"},
+            {"by": By.XPATH, "selector": "//li[@data-toggle='login']//span[text()='로그인']", "method": "click"},
+            
+            # JavaScript 클릭 XPath 버전
+            {"by": By.XPATH, "selector": "//li[@class='headers__utils--item -login'][@data-toggle='login']", "method": "js_click"},
+            {"by": By.XPATH, "selector": "//li[@data-toggle='login']//kc-button", "method": "js_click"},
+        ]
+        
+        login_button_found = False
+        for i, selector_info in enumerate(login_selectors):
+            try:
+                by_type = selector_info["by"]
+                selector = selector_info["selector"]
+                method = selector_info["method"]
+                
+                logging.debug(f"로그인 버튼 선택자 시도 {i+1}: {selector}")
+                
+                # 더 짧은 타임아웃으로 빠르게 시도
+                element = WebDriverWait(driver, 5).until(
+                    EC.presence_of_element_located((by_type, selector))
+                )
+                
+                if element.is_displayed():
+                    if method == "js_click":
+                        driver.execute_script("arguments[0].click();", element)
+                    else:
+                        human_like_click(driver, element)
+                    
+                    logging.info(f"✅ 로그인 버튼 클릭 성공: {selector}")
+                    login_button_found = True
+                    break
+                    
+            except (TimeoutException, NoSuchElementException):
+                continue
+            except Exception as e:
+                logging.debug(f"로그인 버튼 클릭 시도 중 오류: {e}")
+                continue
+        
+        if not login_button_found:
+            logging.warning("로그인 버튼을 찾지 못했습니다. 직접 로그인 페이지로 이동합니다.")
+            # 제공받은 정확한 로그인 페이지 URL 사용
+            direct_login_url = "https://www.koreanair.com/login?returnUrl=%2F"
+            
+            try:
+                logging.info(f"직접 로그인 페이지 이동: {direct_login_url}")
+                driver.get(direct_login_url)
+                random_delay(3, 5)
+                
+                # 로그인 페이지에서도 팝업 처리
+                check_and_handle_popups(driver)
+                
+                # 로그인 폼이 있는지 확인
+                WebDriverWait(driver, 15).until(
+                    EC.any_of(
+                        EC.presence_of_element_located((By.ID, "userID")),
+                        EC.presence_of_element_located((By.CSS_SELECTOR, "input[name='userID']")),
+                        EC.presence_of_element_located((By.CSS_SELECTOR, "input[type='text']")),
+                        EC.presence_of_element_located((By.CSS_SELECTOR, "input[placeholder*='아이디']")),
+                        EC.presence_of_element_located((By.CSS_SELECTOR, "input[placeholder*='회원번호']"))
+                    )
+                )
+                logging.info("✅ 직접 로그인 페이지 로드 성공")
+                        
+            except TimeoutException:
+                logging.error(f"직접 로그인 페이지에서도 로그인 폼을 찾을 수 없습니다: {direct_login_url}")
+                raise Exception("모든 로그인 페이지 접근 방법이 실패했습니다.")
+            except Exception as e:
+                logging.error(f"직접 로그인 페이지 이동 실패: {direct_login_url}, 오류: {e}")
+                raise Exception("직접 로그인 페이지 접근이 실패했습니다.")
+        
+        # 4. 로그인 페이지 로드 대기
         WebDriverWait(driver, 20).until(
             lambda d: d.execute_script("return document.readyState") == "complete"
         )
+        random_delay(2, 3)
         
-        # 3. 아이디/비밀번호 입력 (여러 선택자 시도)
+        # 5. 아이디 입력 (더 강화된 선택자)
+        logging.info("아이디를 입력합니다.")
         id_selectors = [
             {"by": By.ID, "selector": "userID", "method": "send_keys", "value": user_id},
             {"by": By.CSS_SELECTOR, "selector": "input[name='userID']", "method": "send_keys", "value": user_id},
+            {"by": By.CSS_SELECTOR, "selector": "input[name='userid']", "method": "send_keys", "value": user_id},
+            {"by": By.CSS_SELECTOR, "selector": "input[name*='id' i]", "method": "send_keys", "value": user_id},
             {"by": By.CSS_SELECTOR, "selector": "input[placeholder*='아이디']", "method": "send_keys", "value": user_id},
-            {"by": By.CSS_SELECTOR, "selector": "input[type='text']", "method": "send_keys", "value": user_id}
+            {"by": By.CSS_SELECTOR, "selector": "input[placeholder*='회원번호']", "method": "send_keys", "value": user_id},
+            {"by": By.XPATH, "selector": "//input[@type='text' or @type='email'][1]", "method": "send_keys", "value": user_id},
+            {"by": By.CSS_SELECTOR, "selector": ".login-form input[type='text']", "method": "send_keys", "value": user_id}
         ]
         
-        if not safe_find_and_click(driver, id_selectors, timeout=15, description="아이디 입력"):
+        if not safe_find_and_click(driver, id_selectors, timeout=20, description="아이디 입력"):
             raise Exception("아이디 입력 필드를 찾을 수 없습니다.")
         
         random_delay(0.5, 1)
         
+        # 6. 비밀번호 입력 (더 강화된 선택자)
+        logging.info("비밀번호를 입력합니다.")
         password_selectors = [
             {"by": By.ID, "selector": "userPW", "method": "send_keys", "value": password},
             {"by": By.CSS_SELECTOR, "selector": "input[name='userPW']", "method": "send_keys", "value": password},
-            {"by": By.CSS_SELECTOR, "selector": "input[type='password']", "method": "send_keys", "value": password}
+            {"by": By.CSS_SELECTOR, "selector": "input[name='password']", "method": "send_keys", "value": password},
+            {"by": By.CSS_SELECTOR, "selector": "input[type='password']", "method": "send_keys", "value": password},
+            {"by": By.CSS_SELECTOR, "selector": "input[placeholder*='비밀번호']", "method": "send_keys", "value": password},
+            {"by": By.CSS_SELECTOR, "selector": ".login-form input[type='password']", "method": "send_keys", "value": password}
         ]
         
         if not safe_find_and_click(driver, password_selectors, timeout=15, description="비밀번호 입력"):
@@ -332,62 +450,217 @@ def do_korean_air_login(driver: webdriver.Chrome, user_id: str, password: str) -
         
         random_delay(1, 2)
         
-        # 4. 로그인 버튼 클릭 (여러 선택자 시도)
+        # 7. 로그인 버튼 클릭 (더 강화된 선택자)
+        logging.info("로그인 버튼을 클릭합니다.")
         login_button_selectors = [
+            {"by": By.ID, "selector": "btn-login", "method": "click"},
+            {"by": By.CSS_SELECTOR, "selector": "button[type='submit']", "method": "click"},
+            {"by": By.XPATH, "selector": "//button[contains(., '로그인')]", "method": "click"},
+            {"by": By.CSS_SELECTOR, "selector": ".btn-login", "method": "click"},
+            {"by": By.CSS_SELECTOR, "selector": "input[type='submit']", "method": "click"},
+            {"by": By.CSS_SELECTOR, "selector": ".login-btn", "method": "click"},
+            
+            # JavaScript 클릭 버전들
             {"by": By.ID, "selector": "btn-login", "method": "js_click"},
             {"by": By.CSS_SELECTOR, "selector": "button[type='submit']", "method": "js_click"},
-            {"by": By.CSS_SELECTOR, "selector": ".btn-login", "method": "js_click"},
-            {"by": By.XPATH, "selector": "//button[contains(text(), '로그인')]", "method": "js_click"},
-            {"by": By.CSS_SELECTOR, "selector": "input[type='submit']", "method": "js_click"}
+            {"by": By.XPATH, "selector": "//button[contains(., '로그인')]", "method": "js_click"}
         ]
         
         if not safe_find_and_click(driver, login_button_selectors, timeout=15, description="로그인 버튼 클릭"):
             raise Exception("로그인 버튼을 찾을 수 없습니다.")
         
-        # 5. 로그인 결과 확인 (더 긴 시간 대기)
+        # 8. 로그인 완료 대기 및 확인
+        logging.info("로그인 완료를 확인합니다...")
         random_delay(3, 5)
         
-        # 로그인 성공 확인 (최대 15초 대기)
-        for attempt in range(15):
+        # 더 긴 시간 동안 로그인 상태 확인
+        for attempt in range(20):  # 20초 동안 확인
             if is_logged_in(driver):
                 logging.info("✅ 로그인에 성공했습니다.")
                 save_cookies(driver)
                 return True
             time.sleep(1)
-        
-        # 로그인 실패 원인 분석
+
+        # 로그인 실패 시 디버깅 정보 수집
         current_url = driver.current_url
         page_title = driver.title
+        logging.error(f"로그인 실패 - 현재 URL: {current_url}, 페이지 제목: {page_title}")
         
-        logging.error(f"로그인 후 상태 확인 실패. URL: {current_url}, 제목: {page_title}")
-        
-        # 오류 메시지 확인
+        # 에러 메시지 확인
         error_selectors = [
-            "div.error-message",
-            ".alert-danger",
-            ".login-error",
-            "div[class*='error']"
+            (By.CSS_SELECTOR, ".error-msg"),
+            (By.CSS_SELECTOR, ".alert-danger"),
+            (By.XPATH, "//div[contains(@class, 'error')]"),
+            (By.CSS_SELECTOR, ".login-error")
         ]
         
-        for selector in error_selectors:
+        for by_type, selector in error_selectors:
             try:
-                error_element = driver.find_element(By.CSS_SELECTOR, selector)
+                error_element = driver.find_element(by_type, selector)
                 if error_element.is_displayed():
                     error_text = error_element.text
-                    logging.error(f"로그인 오류 메시지: {error_text}")
-                    break
-            except NoSuchElementException:
+                    logging.error(f"로그인 에러 메시지: {error_text}")
+            except:
                 continue
         
-        # 디버그용 스크린샷 저장
         driver.save_screenshot(f"debug_login_failed_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
-        
         raise Exception("로그인 버튼 클릭 후 로그인 상태를 확인할 수 없습니다.")
 
     except Exception as e:
         logging.error(f"로그인 과정 중 오류 발생: {e}")
         driver.save_screenshot(f"debug_login_error_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
         raise
+
+
+def check_and_handle_popups(driver: webdriver.Chrome):
+    """기존 함수명 유지 - 내용만 개선"""
+    logging.info("페이지 팝업 전체 점검을 시작합니다.")
+    
+    try:
+        # 페이지 완전 로드 대기
+        WebDriverWait(driver, 20).until(
+            lambda d: d.execute_script("return document.readyState") == "complete"
+        )
+        random_delay(3, 5)
+        
+        # 쿠키 팝업 처리
+        handle_cookie_popup_simple(driver)
+        
+        # 기타 팝업들 처리
+        try:
+            close_buttons = driver.find_elements(By.XPATH, "//button[contains(text(), '닫기')] | //button[contains(text(), 'Close')] | //button[@class='close']")
+            for btn in close_buttons:
+                if btn.is_displayed():
+                    driver.execute_script("arguments[0].click();", btn)
+                    logging.info("기타 팝업 닫기 버튼 클릭")
+                    random_delay(1, 2)
+        except Exception as e:
+            logging.debug(f"기타 팝업 처리 중 오류: {e}")
+        
+        logging.info("✅ 페이지 팝업 전체 점검 완료")
+        return True
+        
+    except Exception as e:
+        logging.error(f"페이지 팝업 점검 중 오류: {e}")
+        return False
+
+
+def handle_cookie_popup_simple(driver: webdriver.Chrome):
+    """기존 함수명 유지 - 대기 시간 늘리고 정확한 선택자 사용"""
+    logging.info("쿠키 팝업 처리를 시작합니다.")
+    
+    try:
+        # 1. 더 긴 대기 시간
+        random_delay(5, 8)
+        
+        # 2. 쿠키 팝업이 나타날 때까지 최대 15초 대기
+        popup_found = False
+        for attempt in range(15):
+            try:
+                # 정확한 대한항공 쿠키 팝업 선택자 확인
+                popup_element = driver.find_element(By.CSS_SELECTOR, ".biscuit-banner__content")
+                if popup_element.is_displayed():
+                    logging.info("✅ 쿠키 팝업 발견!")
+                    popup_found = True
+                    break
+            except:
+                pass
+            
+            # 대안 선택자들
+            alternative_selectors = [
+                "#biscuitBanner",
+                ".biscuit-banner__aligner", 
+                "div[aria-labelledby='biscuitBannerTitle']"
+            ]
+            
+            for selector in alternative_selectors:
+                try:
+                    element = driver.find_element(By.CSS_SELECTOR, selector)
+                    if element.is_displayed():
+                        logging.info(f"✅ 쿠키 팝업 발견 (대안): {selector}")
+                        popup_found = True
+                        break
+                except:
+                    continue
+            
+            if popup_found:
+                break
+                
+            time.sleep(1)
+        
+        if not popup_found:
+            logging.info("쿠키 팝업이 없습니다. 건너뜁니다.")
+            return True
+        
+        # 3. 동의 버튼 클릭 (정확한 선택자 우선)
+        button_selectors = [
+            "button.button.-rounded.-confirm",  # 가장 정확한 선택자
+            ".biscuit-banner__button-box button:first-child",
+            "//button[contains(text(), '동의합니다')]",
+            "//button[contains(text(), '동의')]"
+        ]
+        
+        button_clicked = False
+        for selector in button_selectors:
+            try:
+                if selector.startswith("//"):
+                    button = driver.find_element(By.XPATH, selector)
+                else:
+                    button = driver.find_element(By.CSS_SELECTOR, selector)
+                
+                if button.is_displayed() and button.is_enabled():
+                    # 스크롤해서 보이게 만들기
+                    driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", button)
+                    random_delay(1, 2)
+                    
+                    # JavaScript 클릭
+                    driver.execute_script("arguments[0].click();", button)
+                    logging.info(f"✅ 동의 버튼 클릭 성공: {selector}")
+                    button_clicked = True
+                    break
+            except Exception as e:
+                logging.debug(f"버튼 선택자 {selector} 실패: {e}")
+                continue
+        
+        if button_clicked:
+            random_delay(2, 3)
+            
+            # 팝업이 사라졌는지 확인
+            try:
+                popup_element = driver.find_element(By.CSS_SELECTOR, ".biscuit-banner__content")
+                if not popup_element.is_displayed():
+                    logging.info("✅ 쿠키 팝업이 성공적으로 사라졌습니다.")
+                    return True
+            except:
+                logging.info("✅ 쿠키 팝업 요소가 제거되었습니다.")
+                return True
+        
+        # 4. 실패한 경우 전체 버튼 스캔
+        try:
+            all_buttons = driver.find_elements(By.TAG_NAME, "button")
+            logging.info(f"전체 {len(all_buttons)}개 버튼을 스캔합니다.")
+            
+            for button in all_buttons:
+                try:
+                    if button.is_displayed() and button.is_enabled():
+                        button_text = button.text.strip().lower()
+                        if any(keyword in button_text for keyword in ['동의', 'accept', '확인']):
+                            logging.info(f"스캔으로 동의 버튼 발견: '{button.text}'")
+                            driver.execute_script("arguments[0].click();", button)
+                            logging.info("✅ 스캔으로 동의 버튼 클릭 성공")
+                            random_delay(2, 3)
+                            return True
+                except:
+                    continue
+        except Exception as e:
+            logging.warning(f"전체 버튼 스캔 실패: {e}")
+        
+        logging.warning("⚠️ 쿠키 팝업 처리에 실패했지만 계속 진행합니다.")
+        return False
+        
+    except Exception as e:
+        logging.error(f"쿠키 팝업 처리 중 오류: {e}")
+        return False
 
 # 6. 좌석 확인 함수 (개선된 버전)
 @retry(
