@@ -1,0 +1,5 @@
+.env
+__pycache__/
+*.log
+debug_*.png
+korean_air_config.yaml
