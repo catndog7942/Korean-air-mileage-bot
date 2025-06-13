@@ -1,0 +1,2782 @@
+# checker.py (메리어트 예약 포인트 변동 체커) - 수정본 1/2 (로그인 개선)
+
+# -----------------------------------------------------------------------------
+# 0. 필수 라이브러리 불러오기 (Import)
+# -----------------------------------------------------------------------------
+import os
+import time
+import yaml
+import logging
+import pickle
+import random
+import re
+import shutil
+
+class text_in_one_of_elements_contains_number:
+    """
+    주어진 로케이터로 찾은 여러 요소 중 하나라도 표시되고,
+    그 텍스트에서 추출한 숫자가 목표 숫자 문자열과 일치할 때까지 기다리는 Expected Condition.
+    성공 시 해당 웹 요소를 반환합니다.
+    """
+    def __init__(self, locator, target_number_string):
+        self.locator = locator  # 예: (By.XPATH, ".//span[contains(@class, 'some-class')]")
+        self.target_number_string = target_number_string
+
+    def __call__(self, driver_or_element_context):
+        try:
+            # driver_or_element_context는 WebDriverWait에 전달된 드라이버 또는 웹 요소입니다.
+            # 여기서는 card_element가 전달될 것이므로, card_element.find_elements를 사용합니다.
+            elements = driver_or_element_context.find_elements(*self.locator)
+            for element in elements:
+                if element.is_displayed():
+                    raw_text = element.text
+                    if raw_text:  # 텍스트가 비어있지 않은지 확인
+                        extracted_number = re.sub(r'[^\d]', '', raw_text)
+                        if self.target_number_string == extracted_number:
+                            logging.info(f"Custom EC: 요소 (텍스트: '{raw_text}')에서 목표 숫자 '{self.target_number_string}'를 찾았습니다.")
+                            return element  # 일치하는 요소 반환
+            return False  # 아직 일치하는 요소를 찾지 못함
+        except StaleElementReferenceException:
+            return False # 요소가 stale 상태가 되면 다시 시도하도록 False 반환
+        except Exception as e:
+            logging.debug(f"Custom EC 내부 오류: {e}")
+            return False
+
+from datetime import datetime # 날짜/시간 형식 일관성을 위해 추가
+
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import (
+    TimeoutException, NoSuchElementException, WebDriverException,
+    ElementClickInterceptedException, StaleElementReferenceException,
+    InvalidSelectorException, ElementNotInteractableException
+)
+from selenium.webdriver.common.action_chains import ActionChains # ActionChains 추가
+
+from webdriver_manager.chrome import ChromeDriverManager
+from dotenv import load_dotenv
+
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+
+# bot.py에서 send_alert 함수 임포트 시도, 실패 시 더미 함수 사용
+try:
+    from bot import send_alert
+except ImportError:
+    def send_alert_dummy(reservation_number, old_points, new_points, url):
+        """
+        send_alert 함수를 임포트할 수 없을 때 사용되는 더미 알림 함수입니다.
+        콘솔에 알림 내용을 출력합니다.
+        """
+        print(f"🎉 [콘솔 알림 - bot.py 임포트 실패] 예약번호: {reservation_number}, 기존: {old_points}, 새 포인트: {new_points}, URL: {url}")
+    send_alert = send_alert_dummy
+    logging.warning("bot.py에서 send_alert 함수를 임포트하지 못했습니다. 콘솔 알림만 제공됩니다.")
+
+
+# -----------------------------------------------------------------------------
+# 1. 전역 상수 및 환경 설정
+# -----------------------------------------------------------------------------
+# SSL 검증 비활성화 (주의: 보안에 민감한 환경에서는 권장되지 않음)
+os.environ['WDM_SSL_VERIFY'] = '0'
+load_dotenv() # .env 파일에서 환경 변수 로드
+
+# 타임아웃 상수 (초 단위)
+DEFAULT_TIMEOUT = 35  # 기본 대기 시간 증가
+LOGIN_PAGE_TIMEOUT = 40 # 로그인 페이지 관련 요소 대기 시간 증가
+LOGIN_SUCCESS_ELEMENT_TIMEOUT = 45 # 로그인 성공 확인 요소 대기 시간 증가
+LOGIN_RESULT_TIMEOUT = 50 # 로그인 결과 대기 시간 (페이지 이동 등) 증가
+RESERVATION_PAGE_LOAD_TIMEOUT = 40 # 예약 상세 페이지 로드 대기 시간 증가
+RESERVATION_LIST_TIMEOUT = 55  # 나의 예약 페이지에서 카드 목록 로드 대기 시간 증가
+POINT_ELEMENT_TIMEOUT = 35 # 포인트 정보 요소 대기 시간 증가
+SHORT_TIMEOUT = 20 # 짧은 대기 시간 증가
+SIGN_IN_BUTTON_TIMEOUT = 35 # 로그인 버튼 클릭 대기 시간 증가
+SESSION_CHECK_TIMEOUT = 30 # 세션 유효성 검사 대기 시간 증가
+TRIP_CARD_EXPAND_TIMEOUT = 25 # 여행 카드 펼치기 후 내용 로드 대기 시간 증가
+COOKIE_CONSENT_TIMEOUT = 25 # 쿠키 동의 팝업 처리 대기 시간 증가
+COOKIE_DISAPPEAR_TIMEOUT = 15 # 쿠키 팝업 사라짐 확인 대기 시간 증가
+PAGE_INTERACTION_DELAY = (1.5, 3.5) # 페이지 상호작용 후 지연 시간 범위
+
+# 파일 및 디렉토리 이름
+COOKIE_FILE = "marriott_session_cookies.pkl"
+LOG_FILE_NAME = "marriott_checker.log" # 로그 파일 이름 상수화
+SCREENSHOT_DIR = "debug_files"
+USER_DATA_DIR_BASE = "chrome_user_data_marriott_checker" # 임시 사용자 데이터 디렉토리 기본 이름
+
+# 재시도 설정
+RETRY_ATTEMPTS = 3
+RETRY_WAIT_MULTIPLIER = 2.5 # 재시도 대기 시간 배수 증가
+RETRY_WAIT_MAX = 25 # 최대 대기 시간 증가
+
+# -----------------------------------------------------------------------------
+# 1.1 로깅 설정 함수
+# -----------------------------------------------------------------------------
+def setup_logging():
+    """
+    스크립트 실행을 위한 로깅 시스템을 설정합니다.
+    기존 핸들러를 제거하고 파일 및 스트림 핸들러를 새로 설정합니다.
+    """
+    for handler in logging.root.handlers[:]:
+        logging.root.removeHandler(handler)
+
+    logging.basicConfig(
+        level=logging.DEBUG,
+        format='%(asctime)s - %(levelname)s - [%(filename)s:%(lineno)d:%(funcName)s] - %(message)s',
+        handlers=[
+            logging.FileHandler(LOG_FILE_NAME, encoding='utf-8', mode='w'),
+            logging.StreamHandler()
+        ]
+    )
+    logging.getLogger("requests").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.getLogger("selenium.webdriver.remote.remote_connection").setLevel(logging.INFO)
+    logging.getLogger("webdriver_manager").setLevel(logging.INFO)
+    logging.info("로깅 시스템 설정 완료 (DEBUG 레벨).")
+
+# -----------------------------------------------------------------------------
+# 1.2 스크린샷/HTML 파일명 생성 및 디렉토리 관리 함수
+# -----------------------------------------------------------------------------
+def get_debug_filename(base_name: str, reservation_number: str = None, extension: str = "png") -> str:
+    logging.info(f"get_debug_filename called with base_name='{base_name}', reservation_number='{reservation_number}'")
+    """
+    디버깅용 파일(스크린샷, HTML 등)의 저장 경로와 파일명을 생성합니다.
+    """
+    if not os.path.exists(SCREENSHOT_DIR):
+        try:
+            os.makedirs(SCREENSHOT_DIR)
+            logging.info(f"디버그 파일 저장 디렉토리 '{SCREENSHOT_DIR}'가 생성되었습니다.")
+        except OSError as e:
+            logging.error(f"디버그 파일 저장 디렉토리 '{SCREENSHOT_DIR}' 생성에 실패했습니다: {e}")
+            return f"{base_name}_{datetime.now().strftime('%Y%m%d-%H%M%S')}.{extension}"
+
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")[:-3]
+    filename_base = f"{base_name}_{timestamp}"
+    if reservation_number:
+        safe_reservation_number = re.sub(r'[\\/*?:"<>|]', "", str(reservation_number))
+        filename_base = f"{base_name}_{safe_reservation_number}_{timestamp}"
+    return os.path.join(SCREENSHOT_DIR, f"{filename_base}.{extension}")
+
+# -----------------------------------------------------------------------------
+# 1.3 봇 탐지 회피를 위한 헬퍼 함수
+# -----------------------------------------------------------------------------
+def random_delay(min_seconds: float = PAGE_INTERACTION_DELAY[0], max_seconds: float = PAGE_INTERACTION_DELAY[1]):
+    """지정된 범위 내에서 랜덤한 시간 동안 실행을 지연시킵니다."""
+    delay_time = random.uniform(min_seconds, max_seconds)
+    logging.debug(f"랜덤 지연 실행: {delay_time:.2f}초")
+    time.sleep(delay_time)
+
+def human_like_typing(element, text: str):
+    """요소에 사람처럼 타이핑합니다. 한 번에 모든 텍스트를 보내는 대신 한 글자씩 입력합니다."""
+    logging.debug(f"'{element.get_attribute('name') if element.get_attribute('name') else 'N/A'}' 요소에 '{text[:5]}...' 타이핑 시작...")
+    for char_to_type in text:
+        element.send_keys(char_to_type)
+        time.sleep(random.uniform(0.08, 0.3)) # 각 문자 입력 후 지연 시간 증가 (0.08 ~ 0.3초)
+    logging.debug(f"'{element.get_attribute('name') if element.get_attribute('name') else 'N/A'}' 요소에 타이핑 완료.")
+
+def human_like_click(driver: webdriver.Chrome, element):
+    """요소를 사람처럼 클릭합니다. ActionChains를 사용하여 마우스 이동 및 클릭을 시뮬레이션합니다."""
+    try:
+        logging.debug(f"'{element.tag_name}' 요소에 사람처럼 클릭 시도...")
+        # 요소가 화면에 보이도록 스크롤
+        driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'nearest'});", element)
+        random_delay(0.5, 1.0) # 스크롤 후 안정화
+
+        actions = ActionChains(driver)
+        # 요소로 마우스 이동 (랜덤한 오프셋 추가 고려 가능)
+        actions.move_to_element(element)
+        actions.pause(random.uniform(0.5, 1.2)) # 마우스 이동 후 짧은 멈춤
+        actions.click(element)
+        actions.perform()
+        logging.info(f"'{element.tag_name}' 요소 사람처럼 클릭 성공.")
+        random_delay(1.0, 2.0) # 클릭 후 지연
+    except ElementNotInteractableException:
+        logging.warning(f"'{element.tag_name}' 요소가 클릭 불가능(Not Interactable). JavaScript 클릭 시도.")
+        driver.execute_script("arguments[0].click();", element)
+        logging.info(f"'{element.tag_name}' 요소 JavaScript 클릭 성공.")
+        random_delay(0.8, 1.5)
+    except Exception as e:
+        logging.error(f"'{element.tag_name}' 요소 사람처럼 클릭 중 오류: {e}. JavaScript 클릭 시도.")
+        driver.execute_script("arguments[0].click();", element) # 실패 시 JS 클릭으로 대체
+        logging.info(f"'{element.tag_name}' 요소 JavaScript 클릭 성공 (오류 후).")
+        random_delay(0.8, 1.5)
+
+
+# -----------------------------------------------------------------------------
+# 1.4 재시도 기능이 포함된 웹 드라이버 액션 헬퍼 함수
+# -----------------------------------------------------------------------------
+class SessionExpiredOnGetURLException(WebDriverException):
+    """URL GET 요청 중 세션 만료 시 발생하는 예외입니다."""
+    pass
+
+class AccessDeniedOnGetURLException(WebDriverException):
+    """URL GET 요청 중 접근 거부 시 발생하는 예외입니다."""
+    pass
+
+class LoginBlockedByWebsiteException(WebDriverException):
+    """웹사이트에 의해 로그인이 차단된 것으로 판단될 때 발생하는 예외입니다."""
+    pass
+
+@retry(
+    stop=stop_after_attempt(RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=RETRY_WAIT_MULTIPLIER, max=RETRY_WAIT_MAX),
+    retry=retry_if_exception_type(WebDriverException),
+    reraise=True
+)
+def get_url_with_retry(driver: webdriver.Chrome, url: str, check_security_issues: bool = True, force_cookie_consent_check: bool = True):
+    """
+    재시도 로직을 포함하여 지정된 URL로 이동합니다.
+    쿠키 동의 처리 및 일반적인 보안 문제(세션 만료, 접근 거부 등)를 확인합니다.
+    """
+    logging.debug(f"URL 접속 시도: {url} (보안 검사: {check_security_issues}, 강제 쿠키 확인: {force_cookie_consent_check})")
+    
+    # 사람과 유사한 이동을 위한 프리로드 지연
+    time.sleep(random.uniform(1.5, 3.5))
+    
+    # 무작위 중간 페이지 방문 (봇 탐지 회피)
+    if random.random() < 0.3 and "sign-in.mi" not in url and "reservationList" not in url:  # 30% 확률로 중간 페이지 방문 (로그인/예약 페이지 제외)
+        interim_pages = [
+            "https://www.marriott.com/ko/default.mi",
+            "https://www.marriott.com/ko/about/culture-and-values/core-values.mi",
+            "https://www.marriott.com/ko/travel-planning/travel-planning.mi"
+        ]
+        interim_url = random.choice(interim_pages)
+        logging.debug(f"봇 탐지 회피를 위한 중간 페이지 방문: {interim_url}")
+        driver.get(interim_url)
+        WebDriverWait(driver, DEFAULT_TIMEOUT / 2).until(
+            lambda d: d.execute_script('return document.readyState') == 'complete'
+        )
+        _simulate_human_browsing(driver)  # 사람처럼 스크롤 등 활동
+        time.sleep(random.uniform(2.0, 4.5))
+    
+    # 실제 대상 URL로 이동
+    driver.get(url)
+    WebDriverWait(driver, DEFAULT_TIMEOUT).until(
+        lambda d: d.execute_script('return document.readyState') == 'complete'
+    )
+    
+    # 더 자연스러운 페이지 로드 대기 시간
+    random_delay(min_seconds=2.5, max_seconds=5.5)
+
+    # 쿠키 동의 처리
+    if not force_cookie_consent_check and "marriott.com" in driver.current_url.lower():
+        logging.info(f"URL ({driver.current_url}) 접속. 이미 Marriott 도메인이고 강제 쿠키 확인이 아니므로 쿠키 동의 처리 건너뜁니다.")
+    else:
+        logging.info(f"URL ({driver.current_url}) 접속 후 쿠키 동의 처리 시도 (강제 확인: {force_cookie_consent_check})...")
+        _handle_cookie_consent(driver)
+    
+    # 자연스러운 페이지 상호작용 (스크롤 등) 추가
+    _simulate_human_browsing(driver)
+    
+    # 더 긴 페이지 안정화 대기 시간
+    random_delay(min_seconds=3.0, max_seconds=6.0)
+
+    current_url_lower = driver.current_url.lower()
+    page_title_lower = driver.title.lower()
+    page_source_content = ""
+    page_source_lower = ""
+    try:
+        page_source_content = driver.page_source
+        page_source_lower = page_source_content.lower()
+    except WebDriverException:
+        logging.warning("get_url_with_retry: 페이지 소스를 가져오는 데 실패했습니다 (쿠키 처리 후).")
+        driver.save_screenshot(get_debug_filename(f"error_get_page_source_failed_after_cookie_handle_{url.split('/')[-1].split('?')[0]}"))
+
+    if check_security_issues:
+        if "expiredsession.mi" in current_url_lower or "만료된 세션" in page_title_lower:
+            logging.error(f"URL {url} 접속 후 '만료된 세션' 페이지로 이동했습니다. (제목: {driver.title}, URL: {driver.current_url})")
+            driver.save_screenshot(get_debug_filename(f"error_expired_session_on_get_url_{url.split('/')[-1].split('?')[0]}"))
+            raise SessionExpiredOnGetURLException("get_url_with_retry: 세션 만료 페이지로 이동됨")
+
+        if "access denied" in page_title_lower \
+           or (page_source_lower and "access denied" in page_source_lower) \
+           or "accessdenied" in current_url_lower :
+            logging.error(f"URL {url} 접속 후 'Access Denied' 감지됨. (제목: {driver.title}, URL: {driver.current_url})")
+            driver.save_screenshot(get_debug_filename(f"error_access_denied_on_get_url_{url.split('/')[-1].split('?')[0]}"))
+            raise AccessDeniedOnGetURLException("get_url_with_retry: Access Denied 페이지로 이동됨")
+
+        if "sign-in.mi" in current_url_lower and page_source_lower:
+            error_keywords_to_check = [
+                "we can't process your request", 
+                "our apologies", 
+                "sign-in is temporarily not available", 
+                "요청을 처리할 수 없습니다",
+                "we can't process your request"
+            ]
+            explicit_error_message_selector = "div[class*='message-box-error'] p, div[data-testid='form-error'] p, div.m-message-box-error p" 
+            found_explicit_error = False
+            detected_keywords_in_explicit_error = []
+            try:
+                error_message_elements = driver.find_elements(By.CSS_SELECTOR, explicit_error_message_selector)
+                for error_element in error_message_elements:
+                    if error_element.is_displayed():
+                        error_text_lower = error_element.text.lower()
+                        for keyword in error_keywords_to_check:
+                            if keyword in error_text_lower:
+                                detected_keywords_in_explicit_error.append(keyword)
+                                found_explicit_error = True
+                        if found_explicit_error: break
+                if found_explicit_error:
+                    logging.error(f"로그인 페이지의 명시적 오류 메시지 영역({explicit_error_message_selector})에서 '{detected_keywords_in_explicit_error}' 감지됨.")
+                    html_filename = get_debug_filename("debug_login_page_explicit_error_detected", extension="html")
+                    try:
+                        with open(html_filename, "w", encoding="utf-8") as f: f.write(page_source_content)
+                        logging.info(f"명시적 오류 감지! HTML 소스 저장: {html_filename}")
+                    except Exception as e_save_html: logging.error(f"HTML 소스 저장 실패: {e_save_html}")
+                    screenshot_filename = get_debug_filename("error_login_page_explicit_error_keyword_detected")
+                    driver.save_screenshot(screenshot_filename)
+                    raise LoginBlockedByWebsiteException(f"get_url_with_retry: 로그인 페이지에 명시적 오류 메시지 감지 ('{detected_keywords_in_explicit_error}')")
+                else:
+                    logging.info(f"로그인 페이지에 명시적인 오류 메시지({explicit_error_message_selector})는 발견되지 않았습니다.")
+            except NoSuchElementException:
+                logging.info(f"로그인 페이지에 명시적인 오류 메시지 컨테이너({explicit_error_message_selector}) 없음.")
+            except Exception as e_explicit_check:
+                logging.warning(f"명시적 오류 메시지 확인 중 예외 발생: {e_explicit_check}.")
+
+    if "Marriott" not in driver.title and "메리어트" not in driver.title:
+        logging.warning(f"URL {url} 접속 후 페이지 제목이 예상과 다릅니다: {driver.title}")
+
+    logging.info(f"성공적으로 URL에 접속 완료 (쿠키 처리 시도 후): {url} (현재 제목: {driver.title})")
+
+
+# 사람같은 브라우징 시뮬레이션 함수 추가
+def _simulate_human_browsing(driver: webdriver.Chrome):
+    """사람과 유사한 웹 브라우징 동작을 시뮬레이션합니다."""
+    try:
+        # 현재 페이지의 높이 얻기
+        page_height = driver.execute_script("return Math.max(document.body.scrollHeight, document.documentElement.scrollHeight)")
+        viewport_height = driver.execute_script("return window.innerHeight")
+        
+        if page_height > viewport_height:
+            # 스크롤 행동 결정 (100% 확률로 어떤 스크롤은 함)
+            scroll_type = random.choices(
+                ["slow_scroll", "fast_scroll", "random_jumps"],
+                weights=[0.7, 0.2, 0.1],  # 70% 느린 스크롤, 20% 빠른 스크롤, 10% 무작위 점프
+                k=1
+            )[0]
+            
+            if scroll_type == "slow_scroll":
+                logging.debug("자연스러운 느린 스크롤 시뮬레이션 중...")
+                # 느린 스크롤: 여러 단계의 작은 스크롤
+                scroll_count = random.randint(3, 8)  # 3-8회 스크롤
+                for i in range(scroll_count):
+                    scroll_amount = random.randint(100, 500)  # 100-500px 사이 스크롤
+                    driver.execute_script(f"window.scrollBy(0, {scroll_amount});")
+                    time.sleep(random.uniform(0.5, 1.2))  # 스크롤 사이 지연
+                
+                # 확률적으로 다시 맨 위로 스크롤
+                if random.random() < 0.6:  # 60% 확률
+                    time.sleep(random.uniform(0.5, 1.5))
+                    driver.execute_script("window.scrollTo(0, 0);")
+                    time.sleep(random.uniform(0.3, 0.7))
+            
+            elif scroll_type == "fast_scroll":
+                logging.debug("빠른 페이지 스캔 스크롤 시뮬레이션 중...")
+                # 빠른 스크롤: 페이지 끝까지 빠르게 이동 후 다시 위로
+                driver.execute_script(f"window.scrollTo(0, {page_height});")
+                time.sleep(random.uniform(0.8, 1.5))
+                driver.execute_script("window.scrollTo(0, 0);")
+                time.sleep(random.uniform(0.5, 1.0))
+            
+            else:  # random_jumps
+                logging.debug("무작위 스크롤 점프 시뮬레이션 중...")
+                # 무작위 점프: 페이지 내에서 무작위 위치로 2-3회 점프
+                jumps = random.randint(2, 3)
+                for _ in range(jumps):
+                    random_position = random.randint(0, page_height)
+                    driver.execute_script(f"window.scrollTo(0, {random_position});")
+                    time.sleep(random.uniform(0.8, 2.0))
+        
+        # 무작위 요소에 마우스 호버 시도 (간단한 상호작용)
+        try:
+            elements_to_try = ["a", "button", "h1", "h2", "div.m-button"]
+            element_selector = random.choice(elements_to_try)
+            elements = driver.find_elements(By.CSS_SELECTOR, element_selector)
+            
+            if elements and random.random() < 0.4:  # 40% 확률로 실행
+                random_element = random.choice(elements)
+                ActionChains(driver).move_
+
+        except Exception as e_hover:
+            logging.debug(f"마우스 호버 시뮬레이션 중 무시할 수 있는 오류: {e_hover}")
+    
+    except Exception as e:
+        logging.debug(f"사람 브라우징 시뮬레이션 중 오류 (무시됨): {e}")
+
+
+@retry(
+    stop=stop_after_attempt(RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=RETRY_WAIT_MULTIPLIER, max=RETRY_WAIT_MAX),
+    retry=retry_if_exception_type((TimeoutException, StaleElementReferenceException)),
+    reraise=True
+)
+def find_element_with_retry(driver: webdriver.Chrome, by: str, value: str, condition=EC.visibility_of_element_located, timeout: int = DEFAULT_TIMEOUT):
+    """
+    재시도 로직을 포함하여 웹 요소를 찾습니다.
+    """
+    logging.debug(f"요소 찾기 시도: By.{by}='{value}', 조건={condition.__name__ if hasattr(condition, '__name__') else str(condition)}, 타임아웃={timeout}초")
+    element = WebDriverWait(driver, timeout).until(condition((by, value)))
+    random_delay(0.5, 1.2) # 요소 찾은 후 짧은 지연
+    logging.debug(f"요소 찾기 성공: By.{by}='{value}'")
+    return element
+
+# -----------------------------------------------------------------------------
+# 2. 웹 드라이버 초기화 함수
+# -----------------------------------------------------------------------------
+def init_driver() -> tuple[webdriver.Chrome, str]:
+    """
+    Chrome 웹 드라이버를 초기화하고 봇 탐지 회피를 위한 다양한 옵션을 설정합니다.
+    """
+    logging.info("스텔스 Chrome 웹 드라이버 초기화 프로세스를 시작합니다 (봇 탐지 회피 강화)...")
+    
+    # 추가 import
+    try:
+        import undetected_chromedriver as uc
+        from selenium_stealth import stealth
+        use_stealth = True
+        logging.info("스텔스 드라이버 모듈 로드 성공. 스텔스 모드를 사용합니다.")
+    except ImportError:
+        use_stealth = False
+        logging.warning("스텔스 드라이버 모듈을 로드할 수 없습니다. 일반 모드를 사용합니다.")
+        logging.warning("스텔스 모드를 사용하려면: pip install undetected-chromedriver selenium-stealth")
+    
+    # 임시 사용자 데이터 디렉토리 생성
+    random_profile_suffix = f"{int(time.time())}_{random.randint(1000,9999)}"
+    current_user_data_dir = os.path.join(os.getcwd(), f"{USER_DATA_DIR_BASE}_{random_profile_suffix}")
+    logging.info(f"임시 사용자 데이터 디렉토리 사용: {current_user_data_dir}")
+
+    # 스텔스 모드 사용 시 로직
+    if use_stealth:
+        try:
+            # 옵션 설정
+            options = uc.ChromeOptions()
+            options.add_argument(f"--user-data-dir={current_user_data_dir}")
+            options.add_argument("--no-sandbox")
+            options.add_argument("--start-maximized")
+            options.add_argument("--disable-extensions")
+            options.add_argument("--disable-popup-blocking")
+            options.add_argument("--lang=ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7")
+            options.add_argument("--disable-blink-features=AutomationControlled")
+            
+            # 봇 감지 회피를 위한 추가 옵션
+            options.add_argument('--disable-features=IsolateOrigins,site-per-process')
+            options.add_argument('--disable-site-isolation-trials')
+            options.add_argument('--disable-web-security')
+            options.add_argument('--disable-features=EnableEphemeralFlashPermission')
+            options.add_argument('--disable-infobars')
+            
+            # 랜덤 사용자 에이전트 선택
+            user_agents = [
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/125.0"
+            ]
+            selected_user_agent = random.choice(user_agents)
+            options.add_argument(f'--user-agent={selected_user_agent}')
+            
+            # 플랫폼 값 설정
+            platform_value = "Win32" if "Windows" in selected_user_agent else "MacIntel" if "Macintosh" in selected_user_agent else "Linux x86_64"
+            logging.info(f"navigator.platform을 '{platform_value}'로 설정합니다.")
+            
+            # Undetected Chrome 드라이버 초기화
+            logging.info("Undetected ChromeDriver 객체 생성 시도...")
+            driver = uc.Chrome(options=options, version_main=124)  # 크롬 버전 지정
+            
+            # Selenium-Stealth 설정 적용
+            logging.info("Selenium-Stealth 적용 시도...")
+            stealth(
+                driver,
+                user_agent=selected_user_agent,
+                languages=["ko-KR", "ko", "en-US", "en"],
+                vendor="Google Inc.",
+                platform=platform_value,
+                webgl_vendor="Intel Inc.",
+                renderer="Intel Iris OpenGL Engine",
+                fix_hairline=True,
+                run_on_insecure_origins=True
+            )
+            
+            # 디버깅 목적으로 navigator 속성 검증
+            driver.get('about:blank')
+            webdriver_value = driver.execute_script("return navigator.webdriver")
+            logging.info(f"navigator.webdriver 값: {webdriver_value} (undefined 또는 false여야 함)")
+            
+            logging.info("스텔스 크롬 드라이버 초기화 성공!")
+            return driver, current_user_data_dir
+            
+        except Exception as e:
+            logging.error(f"스텔스 드라이버 초기화 중 오류: {e}. 일반 모드로 대체합니다.", exc_info=True)
+            # 스텔스 모드 실패 시 일반 모드로 대체 (아래 일반 코드가 실행됨)
+            if 'current_user_data_dir' in locals() and os.path.exists(current_user_data_dir):
+                try:
+                    shutil.rmtree(current_user_data_dir)
+                    logging.info(f"스텔스 모드 실패 후 임시 디렉토리 '{current_user_data_dir}' 삭제.")
+                except Exception as e_rm:
+                    logging.error(f"임시 디렉토리 삭제 실패: {e_rm}")
+    
+    # 원본 드라이버 생성 코드 (스텔스 실패 또는 사용 불가능 시)
+    options = Options()
+    options.add_argument(f"--user-data-dir={current_user_data_dir}")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--start-maximized")
+    options.add_argument("window-size=1920,1080")
+    options.add_argument("--lang=ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7")
+    options.add_argument("--accept-lang=ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7")
+    options.add_argument("--disable-extensions")
+    options.add_argument("--proxy-server='direct://'")
+    options.add_argument("--proxy-bypass-list=*")
+    options.add_argument("--no-first-run")
+    options.add_argument("--no-default-browser-check")
+    options.add_argument("--disable-component-update")
+    options.add_argument("--log-level=0")
+    options.add_argument("--disable-site-isolation-trials")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--disable-software-rasterizer")
+    options.add_argument("--disable-features=VizDisplayCompositor,GpuProcess,MediaRouter,DialMediaRouteProvider,OptimizationHints,Translate,InterestGroupStorage,OnDeviceSpeechRecognition,OnDeviceTextToSpeech,WebSpeechAPI,VoiceInteraction,IdleDetection")
+    options.add_argument("--disable-voice-input")
+    options.add_argument("--disable-speech-api")
+    options.add_argument("--disable-background-timer-throttling")
+    options.add_argument("--disable-backgrounding-occluded-windows")
+    options.add_argument("--disable-renderer-backgrounding")
+    options.add_argument("--disable-hang-monitor")
+    options.add_experimental_option("excludeSwitches",
+                                    ["enable-automation", "enable-logging", "load-extension",
+                                     "disable-popup-blocking", "ignore-certificate-errors",
+                                     "disable-translate", "safebrowsing-disable-auto-update", "metrics-recording-only"])
+    options.add_experimental_option('useAutomationExtension', False)
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument("--disable-infobars")
+    options.add_argument("--disable-popup-blocking")
+    options.add_argument("--disable-default-apps")
+    options.add_argument("--disable-component-extensions-with-background-pages")
+
+    prefs = {
+        "credentials_enable_service": False,
+        "profile.password_manager_enabled": False,
+        "profile.default_content_setting_values.notifications": 2,
+        "profile.default_content_setting_values.popups": 0,
+        "autofill.profile_enabled": False,
+        "download.prompt_for_download": False,
+        "download.default_directory": "/dev/null",
+        "safebrowsing.enabled": True,
+        "safebrowsing.protection_enabled": False,
+        "profile.cookie_controls_mode": 0,  # 추가: 쿠키 제어 비활성화
+        "profile.default_content_setting_values.cookies": 1,  # 추가: 모든 쿠키 허용
+        "profile.block_third_party_cookies": False  # 추가: 타사 쿠키 차단 해제
+    }
+    options.add_experimental_option("prefs", prefs)
+
+    options.add_argument("--dns-prefetch-disable")
+    options.add_argument("--disable-preconnect")
+
+    # 더 넓은 범위의 User-Agent 목록에서 랜덤하게 선택
+    user_agents = [
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:109.0) Gecko/20100101 Firefox/125.0"
+    ]
+    selected_user_agent = random.choice(user_agents)
+    options.add_argument(f"user-agent={selected_user_agent}")
+    logging.info(f"랜덤 User-Agent 적용: {selected_user_agent}")
+    
+    # User-Agent에 맞는 platform 값 설정
+    platform_value = "Win32" if "Windows" in selected_user_agent else "MacIntel" if "Macintosh" in selected_user_agent else "Linux x86_64"
+    logging.info(f"navigator.platform을 '{platform_value}'로 설정합니다.")
+  
+    driver = None
+    try:
+        logging.info("webdriver-manager를 사용하여 ChromeDriver 경로 확인 및 설정을 시작합니다...")
+        service_log_path = os.path.join(os.getcwd(), 'chromedriver_service.log')
+        logging.info(f"ChromeDriver 서비스 로그는 '{service_log_path}'에 저장됩니다.")
+        os.environ['WDM_LOG_LEVEL'] = '0'
+        os.environ['WDM_PRINT_FIRST_LINE'] = 'False'
+
+        chrome_driver_path = ChromeDriverManager().install()
+        logging.info(f"ChromeDriver 경로 확인/설치 완료: {chrome_driver_path}")
+
+        service = Service(executable_path=chrome_driver_path,
+                          service_args=["--log-level=ALL", "--append-log"],
+                          log_output=service_log_path)
+        logging.info("Chrome 서비스 객체 생성을 시작합니다...")
+
+        logging.info("webdriver.Chrome 객체 초기화를 시작합니다...")
+        # 새로 추가: 서비스가 실행 중인지 5초마다 확인하는 옵션 활성화
+        driver = webdriver.Chrome(service=service, options=options)
+        logging.info("webdriver.Chrome 객체 초기화 성공!")
+
+        # 향상된 CDP 스크립트로 자동화 감지 우회  
+        cdp_script_source = f"""
+            // WebDriver 속성 제거
+            Object.defineProperty(navigator, 'webdriver', {{
+              get: () => undefined
+            }});
+            
+            // 언어 설정
+            Object.defineProperty(navigator, 'languages', {{
+              get: () => ['ko-KR', 'ko', 'en-US', 'en']
+            }});
+            
+            // 플랫폼 설정
+            Object.defineProperty(navigator, 'platform', {{
+              get: () => '{platform_value}'
+            }});
+            
+            // 가짜 플러그인 설정
+            Object.defineProperty(navigator, 'plugins', {{
+                get: () => [
+                    {{ name: 'Chrome PDF Plugin', filename: 'internal-pdf-viewer', description: 'Portable Document Format', mimeTypes: [{{ type: 'application/x-google-chrome-pdf', suffixes: 'pdf', description: 'Portable Document Format' }}] }},
+                    {{ name: 'Chrome PDF Viewer', filename: 'mhjfbmdgcfjbbpaeojofohoefgiehjai', description: '', mimeTypes: [{{ type: 'application/pdf', suffixes: 'pdf', description: '' }}] }},
+                    {{ name: 'Native Client', filename: 'internal-nacl-plugin', description: '', mimeTypes: [{{ type: 'application/x-nacl', suffixes: '', description: 'Native Client Executable' }}] }}
+                ]
+            }});
+            
+            // 가짜 온라인 상태
+            Object.defineProperty(navigator, 'onLine', {{
+              get: () => true
+            }});
+            
+            // 가짜 사용자 활동 시뮬레이션 (마우스 움직임)
+            (() => {{
+                let lastTime = 0;
+                const minDelay = 900; // 최소 딜레이 (밀리초)
+                
+                // 실제 이벤트 생성 함수 정의
+                const dispatchEvent = (name, x, y) => {{
+                    const now = Date.now();
+                    if (now - lastTime < minDelay) return;
+                    lastTime = now;
+                
+                    const event = new MouseEvent(name, {{
+                        view: window,
+                        bubbles: true,
+                        cancelable: true,
+                        clientX: x,
+                        clientY: y
+                    }});
+                    
+                    document.dispatchEvent(event);
+                }};
+                
+                // 5-10초마다 무작위 마우스 움직임 이벤트 생성
+                setInterval(() => {{
+                    if (Math.random() > 0.7) {{ // 70% 확률로 마우스 이벤트 생성
+                        const x = Math.floor(Math.random() * window.innerWidth);
+                        const y = Math.floor(Math.random() * window.innerHeight);
+                        dispatchEvent('mousemove', x, y);
+                    }}
+                }}, Math.floor(Math.random() * 5000) + 5000);
+            }})();
+            
+            // Permission API 가짜 응답
+            if (navigator.permissions) {{
+                navigator.permissions.query = ((originalQuery) => {{
+                    return (parameters) => {{
+                        return new Promise((resolve, reject) => {{
+                            const qry = originalQuery.call(navigator.permissions, parameters);
+                            qry.then((result) => {{
+                                if (parameters.name === 'notifications') {{
+                                    Object.defineProperty(result, 'state', {{
+                                        get: () => 'granted'
+                                    }});
+                                }}
+                                resolve(result);
+                            }}, reject);
+                        }});
+                    }};
+                }})(navigator.permissions.query);
+            }}
+            
+            // 자동 스크롤 방지
+            document.createElement = ((originalFunction) => {{
+                return function(tagName) {{
+                    const element = originalFunction.call(document, tagName);
+                    if (tagName.toLowerCase() === 'iframe') {{
+                        Object.defineProperty(element, 'contentWindow', {{
+                            get: function() {{ return window; }}
+                        }});
+                    }}
+                    return element;
+                }};
+            }})(document.createElement);
+        """
+        
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {
+            "source": cdp_script_source
+        })
+        logging.info("향상된 Navigator 속성 위장 및 봇 탐지 회피 스크립트가 성공적으로 주입되었습니다.")
+        
+        # 창 크기 최대화 
+        driver.maximize_window()
+        
+        # 창 크기 다시 한번 확인 및 설정 (일부 OS에서는 maximize 명령이 제대로 작동하지 않을 수 있음)
+        try:
+            screen_width, screen_height = driver.execute_script("return [window.screen.availWidth, window.screen.availHeight];")
+            driver.set_window_size(screen_width, screen_height)
+            logging.info(f"브라우저 창 크기 설정 완료: {screen_width}x{screen_height}")
+        except Exception as e:
+            logging.warning(f"창 크기 설정 중 오류 발생: {e}, 기본 창 크기 사용")
+        
+        logging.info("Chrome 웹 드라이버 초기화가 성공적으로 완료되었습니다.")
+        return driver, current_user_data_dir
+
+    except WebDriverException as wde:
+        logging.critical(f"웹 드라이버 초기화 중 WebDriverException 발생: {wde}.", exc_info=True)
+        if driver: driver.quit()
+        if 'current_user_data_dir' in locals() and os.path.exists(current_user_data_dir):
+            try: shutil.rmtree(current_user_data_dir)
+            except OSError as e_rm: logging.error(f"오류 발생 시 임시 프로필 {current_user_data_dir} 삭제 실패: {e_rm}")
+        raise
+    except Exception as e:
+        logging.critical(f"웹 드라이버 초기화 중 예기치 않은 오류 발생: {e}", exc_info=True)
+        if driver: driver.quit()
+        if 'current_user_data_dir' in locals() and os.path.exists(current_user_data_dir):
+            try: shutil.rmtree(current_user_data_dir)
+            except OSError as e_rm: logging.error(f"오류 발생 시 임시 프로필 {current_user_data_dir} 삭제 실패: {e_rm}")
+        raise
+# -----------------------------------------------------------------------------
+# 3. 세션 쿠키 관리 함수
+# -----------------------------------------------------------------------------
+def save_cookies(driver: webdriver.Chrome, path: str = COOKIE_FILE):
+    """현재 브라우저 세션의 쿠키를 지정된 파일에 저장합니다."""
+    try:
+        cookies = driver.get_cookies()
+        if cookies: # 쿠키가 있을 때만 저장
+            with open(path, "wb") as f:
+                pickle.dump(cookies, f)
+            logging.info(f"세션 쿠키가 '{path}' 파일에 성공적으로 저장되었습니다.")
+        else:
+            logging.warning(f"저장할 쿠키가 없습니다. ({path})")
+    except Exception as e:
+        logging.error(f"쿠키 저장 중 오류 발생 ('{path}'): {e}", exc_info=True)
+
+def is_session_valid(driver: webdriver.Chrome, user_name: str, timeout: int = SESSION_CHECK_TIMEOUT) -> bool:
+    """
+    현재 세션이 유효한지 확인합니다.
+    """
+    logging.debug(f"is_session_valid 호출됨. 사용자 이름 '{user_name}'으로 세션 유효성 검사 시작 (타임아웃: {timeout}초). 현재 URL: {driver.current_url}")
+    user_greeting_selectors = [
+        {"by": By.XPATH, "value": f"//span[contains(@class, 'm-header__top-nav-txt') and contains(., '{user_name}')]", "desc": "헤더 사용자 이름 (데스크톱)"},
+        {"by": By.XPATH, "value": f"//div[@class='mp__member-name t-title-s' and contains(., '{user_name}')]", "desc": "멤버 패널 사용자 이름"},
+        {"by": By.XPATH, "value": f"//span[contains(@class, 'mobile-only') and contains(., '안녕하세요? {user_name}')]", "desc": "헤더 사용자 이름 (모바일)"},
+        {"by": By.CSS_SELECTOR, "value": "span[data-testid='greetings-name']", "desc": "data-testid 인사말 이름"},
+        {"by": By.CSS_SELECTOR, "value": "button[data-testid='profile-summary-button']", "desc": "data-testid 프로필 요약 버튼"},
+        {"by": By.CSS_SELECTOR, "value": "div[data-testid='nav-profile-initial-avatar']", "desc": "data-testid 프로필 아바타"},
+        {"by": By.CSS_SELECTOR, "value": "a[href*='sign-out.mi'], a[href*='logout.comp']", "desc": "로그아웃 링크"},
+        {"by": By.CSS_SELECTOR, "value": "button[aria-label*='Sign Out'], button[aria-label*='로그아웃']", "desc": "로그아웃 버튼 (aria-label)"}
+    ]
+
+    for item in user_greeting_selectors:
+        by_type, selector_value, description = item["by"], item["value"], item["desc"]
+        try:
+            logging.debug(f"세션 유효성 확인 요소 찾기 시도 ({description}: {selector_value})...")
+            element = WebDriverWait(driver, timeout).until(
+                EC.visibility_of_element_located((by_type, selector_value))
+            )
+            if "avatar" in description.lower() or "profile-summary-button" in description.lower() or "로그아웃" in description.lower() or "sign-out" in description.lower() or "logout" in description.lower():
+                if element.is_displayed():
+                    logging.info(f"세션 유효! ({description} 요소 '{selector_value}' 발견 및 표시됨)")
+                    return True
+            elif user_name.lower() in element.text.lower():
+                 logging.info(f"세션 유효! ({description} 요소 '{selector_value}' 발견 및 사용자 이름 '{user_name}' 확인: '{element.text}')")
+                 return True
+            else:
+                 logging.debug(f"요소 '{selector_value}'는 찾았으나 사용자 이름 '{user_name}' 미포함 (텍스트: '{element.text}').")
+        except TimeoutException:
+            logging.debug(f"세션 확인 요소 ({description}: '{selector_value}')를 시간 내에 찾지 못했습니다 (타임아웃: {timeout}초).")
+        except Exception as e_find:
+            logging.debug(f"세션 확인 요소 ({description}: '{selector_value}') 검색 중 오류: {e_find}")
+
+    logging.warning(f"모든 세션 확인용 선택자로 사용자 '{user_name}'을(를) 찾지 못했습니다. 세션이 유효하지 않거나, 확인 로직/선택자 업데이트가 필요할 수 있습니다.")
+    driver.save_screenshot(get_debug_filename(f"warning_session_invalid_all_selectors_failed_{user_name}"))
+    return False
+
+
+def load_cookies_and_check_session(driver: webdriver.Chrome, path: str = COOKIE_FILE) -> bool:
+    """
+    지정된 파일에서 쿠키를 로드하고, 세션 유효성을 검사합니다.
+    """
+    logging.info(f"세션 쿠키 파일 '{path}' 로드 및 유효성 검사를 시작합니다.")
+    user_name_from_env = os.getenv("MARRIOTT_USER_NAME", "Changhwan")
+
+    try:
+        with open(path, "rb") as f:
+            cookies = pickle.load(f)
+        if not cookies:
+            logging.info("저장된 쿠키 파일이 비어있거나 유효하지 않습니다. 새로 로그인 절차를 진행합니다.")
+            return False
+
+        logging.info(f"'{path}'에서 쿠키를 로드했습니다. 메인 도메인 접속 후 쿠키를 적용합니다.")
+        get_url_with_retry(driver, "https://www.marriott.com/ko/default.mi", check_security_issues=False, force_cookie_consent_check=False)
+        random_delay(min_seconds=2, max_seconds=5)
+
+        for cookie in cookies:
+            if 'expiry' in cookie and isinstance(cookie['expiry'], float):
+                cookie['expiry'] = int(cookie['expiry'])
+            if 'sameSite' not in cookie or cookie['sameSite'] not in ['Strict', 'Lax', 'None']:
+                cookie['sameSite'] = 'Lax'
+            try:
+                driver.add_cookie(cookie)
+            except Exception as cookie_error:
+                logging.warning(f"쿠키 추가 중 오류 발생 (쿠키 정보: {cookie}): {cookie_error}")
+        logging.info("로드된 쿠키를 브라우저에 적용했습니다. 메인 페이지로 다시 이동하여 세션 유효성을 확인합니다.")
+
+        get_url_with_retry(driver, "https://www.marriott.com/ko/default.mi", check_security_issues=True, force_cookie_consent_check=False)
+        random_delay(2.5, 4.5) # 페이지 로드 및 스크립트 실행 대기 시간 증가
+        WebDriverWait(driver, LOGIN_PAGE_TIMEOUT).until(
+            lambda d: d.execute_script('return document.readyState') == 'complete'
+        )
+
+        if is_session_valid(driver, user_name_from_env, timeout=LOGIN_SUCCESS_ELEMENT_TIMEOUT):
+            logging.info("쿠키 로드 후 세션이 유효한 것으로 확인되었습니다. 로그인을 건너뜁니다.")
+            return True
+        else:
+            logging.warning("쿠키 로드 후 세션이 유효하지 않은 것으로 판단됩니다. 새로 로그인합니다.")
+            driver.save_screenshot(get_debug_filename("warning_session_invalid_after_cookie_load"))
+            return False
+
+    except FileNotFoundError:
+        logging.info(f"저장된 쿠키 파일('{path}')을 찾을 수 없습니다. 새로 로그인 절차를 진행합니다.")
+        return False
+    except (pickle.UnpicklingError, EOFError) as pickle_error:
+        logging.error(f"쿠키 파일 '{path}' 파싱 중 오류 발생 (손상된 파일 가능성): {pickle_error}", exc_info=True)
+        try:
+            os.remove(path)
+            logging.info(f"손상 가능성이 있는 쿠키 파일 '{path}'을(를) 삭제했습니다.")
+        except OSError as remove_error:
+            logging.error(f"손상된 쿠키 파일 '{path}' 삭제 실패: {remove_error}")
+        return False
+    except Exception as e:
+        logging.error(f"쿠키 로드 또는 세션 확인 중 예기치 않은 오류 발생: {e}", exc_info=True)
+        return False
+
+# -----------------------------------------------------------------------------
+# 4. 메리어트 웹사이트 로그인 관련 함수들
+# -----------------------------------------------------------------------------
+def _handle_cookie_consent(driver: webdriver.Chrome):
+    """쿠키 동의 배너를 찾아 수락 버튼을 클릭합니다."""
+    logging.info("쿠키 동의 버튼 처리를 시작합니다...")
+    cookie_banner_selector = (By.ID, "onetrust-banner-sdk")
+    cookie_banner_visible = False
+    try:
+        logging.debug(f"쿠키 동의 배너({cookie_banner_selector[0]}='{cookie_banner_selector[1]}') 존재 여부 확인 중...")
+        WebDriverWait(driver, COOKIE_CONSENT_TIMEOUT / 2).until(EC.visibility_of_element_located(cookie_banner_selector))
+        logging.info(f"쿠키 동의 배너({cookie_banner_selector[1]})가 감지되었습니다. 동의 버튼 처리를 진행합니다.")
+        cookie_banner_visible = True
+    except TimeoutException:
+        logging.info(f"쿠키 동의 배너({cookie_banner_selector[1]})가 시간 내에 감지되지 않았습니다. 쿠키 동의 처리를 건너뜁니다.")
+        return
+    except InvalidSelectorException:
+        logging.error(f"쿠키 동의 배너 확인 중 잘못된 선택자({cookie_banner_selector[1]}) 오류. 선택자를 확인하세요.")
+        return
+    except Exception as e_banner_check:
+        logging.warning(f"쿠키 동의 배너 확인 중 예기치 않은 오류: {e_banner_check}. 일단 동의 버튼 찾기를 시도합니다.")
+        cookie_banner_visible = True
+
+    if not cookie_banner_visible:
+        return
+
+    primary_selector_info = {"by": By.ID, "value": "onetrust-accept-btn-handler", "desc": "ID 'onetrust-accept-btn-handler'"}
+    fallback_selectors_info = [
+        {"by": By.XPATH, "value": "//button[contains(translate(normalize-space(text()), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'accept all') or contains(translate(normalize-space(text()), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'allow all')]", "desc": "XPath 'accept all' 또는 'allow all'"},
+        {"by": By.XPATH, "value": "//button[contains(normalize-space(text()),'모두 허용') or contains(normalize-space(text()),'모두 수락')]", "desc": "XPath '모두 허용' 또는 '모두 수락'"},
+        {"by": By.CSS_SELECTOR, "value": "button.banner-accept-button, button[data-testid='accept-all-cookies-button']"},
+    ]
+    selectors_to_try = [primary_selector_info] + fallback_selectors_info
+
+    consent_clicked_successfully = False
+    for selector_info in selectors_to_try:
+        if consent_clicked_successfully: break
+
+        by_type, selector_value, description = selector_info["by"], selector_info["value"], selector_info["desc"]
+        cookie_button_element = None
+        try:
+            logging.debug(f"쿠키 동의 버튼 찾기 시도 ({description}, 타임아웃: {COOKIE_CONSENT_TIMEOUT}초)...")
+            cookie_button_element = WebDriverWait(driver, COOKIE_CONSENT_TIMEOUT).until(
+                EC.element_to_be_clickable((by_type, selector_value))
+            )
+            if not (cookie_button_element.is_displayed() and cookie_button_element.is_enabled()):
+                logging.warning(f"쿠키 동의 버튼 ({description})을 찾았으나, 표시되지 않거나({cookie_button_element.is_displayed()}) 활성화되지 않음({cookie_button_element.is_enabled()}).")
+                driver.save_screenshot(get_debug_filename(f"cookie_btn_not_visible_or_enabled_{description.replace(' ', '_')}"))
+                continue
+
+            logging.debug(f"쿠키 동의 버튼 ({description})이 표시되고 활성화됨. 클릭 시도...")
+            human_like_click(driver, cookie_button_element) # 사람처럼 클릭
+            consent_clicked_successfully = True
+
+            if consent_clicked_successfully:
+                logging.info(f"쿠키 동의 버튼 ({description}) 클릭 시도 완료. 팝업 사라짐 확인 중...")
+                try:
+                    WebDriverWait(driver, COOKIE_DISAPPEAR_TIMEOUT).until_not(
+                        EC.visibility_of_element_located((by_type, selector_value))
+                    )
+                    logging.info(f"쿠키 동의 버튼 ({description}) 클릭 후, 해당 요소가 사라진 것을 확인했습니다.")
+                except TimeoutException:
+                    try:
+                        WebDriverWait(driver, COOKIE_DISAPPEAR_TIMEOUT).until_not(
+                            EC.visibility_of_element_located(cookie_banner_selector)
+                        )
+                        logging.info(f"쿠키 동의 배너({cookie_banner_selector[1]}) 전체가 사라진 것을 확인했습니다.")
+                    except TimeoutException:
+                        logging.warning(f"쿠키 동의 버튼 ({description}) 클릭 후에도 버튼/배너가 계속 존재합니다.")
+                        driver.save_screenshot(get_debug_filename(f"warning_cookie_btn_still_present_after_click_{description.replace(' ', '_')}"))
+                random_delay(0.6, 1.2)
+                break
+        except TimeoutException:
+            logging.debug(f"쿠키 동의 버튼 ({description})을 시간 내에 찾지 못했습니다.")
+        except Exception as e:
+            logging.warning(f"쿠키 동의 버튼 ({description}) 처리 중 예기치 않은 오류 발생: {e}", exc_info=True)
+            driver.save_screenshot(get_debug_filename(f"error_cookie_unexpected_{description.replace(' ', '_')}"))
+
+    if not consent_clicked_successfully:
+        logging.error("모든 방법으로 쿠키 동의 버튼을 클릭하지 못했습니다.")
+        driver.save_screenshot(get_debug_filename("critical_all_cookie_consent_methods_failed"))
+    else:
+        logging.info("쿠키 동의 처리가 성공적으로 완료되었거나 시도되었습니다.")
+
+
+def _perform_login_steps(driver: webdriver.Chrome, email: str, password: str):
+    """로그인 페이지에서 이메일, 비밀번호 입력 및 로그인 버튼 클릭을 수행합니다."""
+    logging.info("로그인 단계 (_perform_login_steps) 실행 시작...")
+    email_field_found = False
+    try:
+        email_input_selectors = [
+            "input[name='input-text-Email or Member Number']",
+            "input#userID", # ID 기반 (일반적)
+            "input#email-existing",
+            "input[type='email']",
+            "input[data-testid='email-text-field'] input",
+            "input[aria-label*='Email or Member Number'], input[aria-label*='이메일 또는 회원번호']" # aria-label (한글 포함)
+        ]
+        for selector_idx, selector in enumerate(email_input_selectors):
+            try:
+                logging.debug(f"이메일 필드 찾기 시도 #{selector_idx+1} (선택자: {selector})...")
+                email_input = find_element_with_retry(driver, By.CSS_SELECTOR, selector, timeout=LOGIN_PAGE_TIMEOUT)
+                # 입력 전 클릭 시도 (필드가 활성화되도록)
+                try:
+                    ActionChains(driver).move_to_element(email_input).click().perform()
+                    random_delay(0.3, 0.7)
+                except: pass
+                email_input.clear()
+                random_delay(0.5, 1.0)
+                human_like_typing(email_input, email)
+                logging.info(f"이메일 입력 완료: {email} (사용된 선택자: {selector})")
+                email_field_found = True
+                break
+            except TimeoutException:
+                logging.debug(f"이메일 입력 필드 (선택자: {selector})를 시간 내에 찾지 못했습니다.")
+            except Exception as e_email_input:
+                logging.warning(f"이메일 입력 필드 (선택자: {selector}) 처리 중 오류: {e_email_input}")
+
+        if not email_field_found:
+            logging.error("모든 시도에도 불구하고 이메일 입력 필드를 찾지 못했습니다. 로그인 실패.")
+            driver.save_screenshot(get_debug_filename("error_email_field_not_found_all_attempts"))
+            raise TimeoutException("이메일 입력 필드를 찾을 수 없습니다.")
+        random_delay(min_seconds=2, max_seconds=5)
+    except Exception as e:
+        logging.error(f"이메일 입력 과정 중 오류 발생: {e}", exc_info=True)
+        if not email_field_found:
+            driver.save_screenshot(get_debug_filename("error_email_input_process"))
+        raise
+
+    password_field_found = False
+    try:
+        random_delay(1.0, 2.0) # 비밀번호 입력 전 추가 지연
+        password_input_selectors = [
+            "input[name='input-text-Password']",
+            "input#password", # ID 기반 (일반적)
+            "input#password-existing",
+            "input[type='password']",
+            "input[data-testid='sign-in-pwrd'] input",
+            "input[aria-label*='Password'], input[aria-label*='비밀번호']" # aria-label (한글 포함)
+        ]
+        password_input_element = None
+        for selector_idx, selector in enumerate(password_input_selectors):
+            try:
+                logging.debug(f"비밀번호 필드 찾기 시도 #{selector_idx+1} (선택자: {selector})...")
+                password_input_element = find_element_with_retry(driver, By.CSS_SELECTOR, selector, timeout=LOGIN_PAGE_TIMEOUT)
+                try:
+                    ActionChains(driver).move_to_element(password_input_element).click().perform()
+                    random_delay(0.3, 0.7)
+                except: pass
+                password_input_element.clear()
+                random_delay(0.5, 1.0)
+                human_like_typing(password_input_element, password)
+                logging.info(f"비밀번호 입력 완료 (사용된 선택자: {selector})")
+                password_field_found = True
+                break
+            except TimeoutException:
+                logging.debug(f"비밀번호 입력 필드 (선택자: {selector})를 시간 내에 찾지 못했습니다.")
+            except Exception as e_pw_input:
+                logging.warning(f"비밀번호 입력 필드 (선택자: {selector}) 처리 중 오류: {e_pw_input}")
+
+        if not password_field_found:
+            logging.error("모든 시도에도 불구하고 비밀번호 입력 필드를 찾지 못했습니다. 로그인 실패.")
+            driver.save_screenshot(get_debug_filename("error_password_field_not_found_all_attempts"))
+            raise TimeoutException("비밀번호 입력 필드를 찾을 수 없습니다.")
+
+        logging.debug("비밀번호 입력 후 Sign In 버튼 클릭 전 추가 지연 (3.0-5.5초)...")
+        random_delay(3.0, 5.5)
+
+        signin_button_selectors = [
+            {"by": By.CSS_SELECTOR, "value": "button[data-testid='sign-in-btn-submit']"},
+            {"by": By.XPATH, "value": "//button[normalize-space()='Sign In' and @type='submit']"},
+            {"by": By.XPATH, "value": "//button[normalize-space()='로그인' and @type='submit']"}, # 한글 '로그인' 버튼
+            {"by": By.CSS_SELECTOR, "value": "button[type='submit'][aria-label*='Sign In'], button[type='submit'][aria-label*='로그인']"},
+            {"by": By.XPATH, "value": "//button[@aria-label='Sign In' and not(@disabled)]"},
+            {"by": By.CSS_SELECTOR, "value": "button[type='submit']"}
+        ]
+        submit_successful = False
+        signin_btn_element_for_js_click = None
+
+        for selector_index, selector_info in enumerate(signin_button_selectors):
+            by_type, btn_selector = selector_info["by"], selector_info["value"]
+            try:
+                logging.debug(f"로그인 버튼 찾기/클릭 시도 #{selector_index+1} (타입: {by_type}, 선택자: {btn_selector}, 타임아웃: {SIGN_IN_BUTTON_TIMEOUT}초)...")
+                signin_btn_element_for_js_click = WebDriverWait(driver, SIGN_IN_BUTTON_TIMEOUT).until(
+                    EC.element_to_be_clickable((by_type, btn_selector))
+                )
+                random_delay(0.8, 1.3)
+                if signin_btn_element_for_js_click.is_displayed() and signin_btn_element_for_js_click.is_enabled():
+                    logging.debug(f"버튼 '{btn_selector}'이(가) 보이고 활성화되어 있습니다. 사람처럼 클릭을 시도합니다.")
+                    human_like_click(driver, signin_btn_element_for_js_click) # 사람처럼 클릭
+                    submit_successful = True
+                    break
+                else:
+                    logging.warning(f"버튼 '{btn_selector}'을(를) 찾았으나 보이거나 활성화되지 않았습니다.")
+            except TimeoutException:
+                logging.debug(f"로그인 버튼 (선택자: {btn_selector})을 찾거나 클릭할 수 없습니다 (타임아웃).")
+            except (ElementClickInterceptedException, ElementNotInteractableException) as click_ex_signin:
+                logging.warning(f"로그인 버튼 (선택자: {btn_selector}) 일반/ActionChains 클릭 실패 ({type(click_ex_signin).__name__}). JavaScript 클릭을 시도합니다.")
+                if signin_btn_element_for_js_click:
+                    try:
+                        driver.execute_script("arguments[0].scrollIntoView(true);", signin_btn_element_for_js_click)
+                        time.sleep(0.5)
+                        driver.execute_script("arguments[0].click();", signin_btn_element_for_js_click)
+                        logging.info(f"JavaScript로 로그인 버튼 클릭 성공 (선택자: {btn_selector})")
+                        submit_successful = True
+                        break
+                    except Exception as e_js_click:
+                        logging.error(f"JavaScript 클릭 실패 (선택자: {btn_selector}): {e_js_click}")
+                else:
+                    logging.warning("JavaScript 클릭 시도 실패: 버튼 요소를 이전에 찾지 못했습니다.")
+            except Exception as e_signin_btn:
+                logging.error(f"로그인 버튼 (선택자: {btn_selector}) 처리 중 예외: {e_signin_btn}")
+
+        if not submit_successful:
+            logging.error("모든 선택자 및 방식으로 로그인 버튼을 클릭하지 못했습니다.")
+            driver.save_screenshot(get_debug_filename("error_signin_button_click_failed_all_methods"))
+            raise TimeoutException("로그인 버튼 클릭 최종 실패 (모든 방법 시도)")
+
+        logging.info("로그인 정보 제출 완료. 로그인 결과를 기다립니다...")
+        random_delay(5.0, 8.0) # 로그인 결과 대기 시간 증가
+    except Exception as e:
+        logging.error(f"비밀번호 입력 또는 제출 과정 중 오류 발생: {e}", exc_info=True)
+        driver.save_screenshot(get_debug_filename("error_password_submit_process_exception"))
+        raise
+
+def _check_login_status(driver: webdriver.Chrome, login_url_fragment: str = "sign-in.mi", user_name: str = "Changhwan") -> bool:
+    """
+    로그인 시도 후 로그인 상태를 확인합니다.
+    """
+    logging.info(f"로그인 상태 확인 (_check_login_status) 시작... 사용자 이름 '{user_name}' 확인 시도.")
+    current_url_on_entry = driver.current_url
+    logging.debug(f"로그인 시도 후 _check_login_status 진입 시 현재 URL: {current_url_on_entry}")
+    screenshot_name_prefix = "login_status_check_page"
+    driver.save_screenshot(get_debug_filename(f"{screenshot_name_prefix}_entry"))
+
+    # 로그인 페이지 오류 메시지 확인 (스크린샷에서 확인된 클래스 포함)
+    login_error_message_selectors = [
+        "//div[contains(@class, 'm-message-box-error')]//p[not(contains(@style,'display: none')) and not(contains(@class,'hidden')) and string-length(normalize-space(text())) > 0]",
+        "//div[contains(@class, 'error-message-banner')]//p[not(contains(@style,'display: none')) and not(contains(@class,'hidden')) and string-length(normalize-space(text())) > 0]",
+        "//div[contains(@class, 'tnt-form-error')]//p", # 일반적인 폼 오류 메시지
+        "//div[@class='m-message-box-error']//p" # 스크린샷의 "We can't process your request" 메시지 컨테이너
+    ]
+    try:
+        logging.debug(f"로그인 페이지 오류 메시지 확인 시도...")
+        visible_error_text = ""
+        for error_selector in login_error_message_selectors:
+            try:
+                error_elements = WebDriverWait(driver, SHORT_TIMEOUT / 2).until(
+                    EC.presence_of_all_elements_located((By.XPATH, error_selector))
+                )
+                for error_box in error_elements:
+                    if error_box.is_displayed():
+                        try:
+                            current_error_text = error_box.text.strip()
+                            if current_error_text:
+                                visible_error_text = current_error_text
+                                logging.error(f"로그인 페이지에 오류 메시지 표시됨 (선택자: {error_selector}): {visible_error_text}")
+                                break
+                        except Exception as e_text:
+                            logging.warning(f"오류 메시지 박스 텍스트 가져오기 실패: {e_text}")
+                if visible_error_text: break # 오류 찾으면 루프 중단
+            except TimeoutException:
+                logging.debug(f"로그인 페이지 오류 메시지 (선택자: {error_selector}) 없음.")
+            except InvalidSelectorException as ise:
+                logging.error(f"로그인 페이지 오류 메시지 확인 중 잘못된 XPath 선택자 ({error_selector}): {ise}")
+            except Exception as e_other_err_check:
+                logging.warning(f"로그인 페이지 오류 메시지 (선택자: {error_selector}) 확인 중 예기치 않은 오류: {e_other_err_check}")
+
+        if visible_error_text:
+            driver.save_screenshot(get_debug_filename(f"{screenshot_name_prefix}_signin_page_error_message_detected"))
+            # 특정 오류 메시지에 따라 예외 발생
+            if "we can’t process your request" in visible_error_text.lower() or \
+               "sign-in is temporarily not available" in visible_error_text.lower() or \
+               "요청을 처리할 수 없습니다" in visible_error_text.lower():
+                raise LoginBlockedByWebsiteException(f"로그인 실패: 웹사이트에서 요청 처리 불가 또는 일시적 사용 불가 메시지 ('{visible_error_text}')")
+            raise Exception(f"로그인 실패: 로그인 페이지에 오류 메시지 표시됨 ('{visible_error_text}')")
+
+    except LoginBlockedByWebsiteException: # 위에서 발생한 예외를 다시 발생시킴
+        raise
+    except Exception as e_generic_error_check:
+        logging.warning(f"로그인 오류 메시지 확인 중 일반 예외: {e_generic_error_check}")
+
+
+    # 로그인 페이지를 벗어났는지 확인
+    try:
+        logging.debug(f"로그인 페이지({login_url_fragment}) 벗어남 확인 시작...")
+        WebDriverWait(driver, LOGIN_RESULT_TIMEOUT).until_not(
+            EC.url_contains(login_url_fragment)
+        )
+        logging.info(f"로그인 페이지 URL에서 벗어난 것을 확인했습니다. 현재 URL: {driver.current_url}")
+        random_delay(3.0, 5.0) # 페이지 전환 후 안정화 시간 증가
+
+        if is_session_valid(driver, user_name, timeout=LOGIN_SUCCESS_ELEMENT_TIMEOUT):
+            logging.info(f"로그인 성공 최종 확인! (사용자 이름 '{user_name}' 관련 요소 발견)")
+            driver.save_screenshot(get_debug_filename("result_login_SUCCESS_final_confirmed"))
+            return True
+        else:
+            logging.warning(f"로그인 페이지는 벗어났으나, 성공 요소를 찾지 못했습니다. 현재 URL: {driver.current_url}, 페이지 제목: {driver.title}")
+            driver.save_screenshot(get_debug_filename(f"{screenshot_name_prefix}_success_element_not_found_after_url_change"))
+            raise Exception(f"로그인 성공 요소({user_name} 포함)를 찾지 못하여 로그인 성공을 확신할 수 없습니다.")
+    except TimeoutException:
+        logging.error(f"로그인 시도 후에도 여전히 로그인 페이지({login_url_fragment})에 머물러 있습니다. (현재 URL: {driver.current_url})")
+        driver.save_screenshot(get_debug_filename(f"{screenshot_name_prefix}_still_on_login_page"))
+        # 이 경우에도 다시 한번 오류 메시지가 있는지 확인
+        try:
+            page_source_lower_final_check = driver.page_source.lower()
+            if "we can’t process your request" in page_source_lower_final_check or \
+               "sign-in is temporarily not available" in page_source_lower_final_check or \
+               "요청을 처리할 수 없습니다" in page_source_lower_final_check:
+                raise LoginBlockedByWebsiteException(f"로그인 실패: 로그인 페이지에 머무르며 웹사이트 처리 불가/일시적 사용 불가 메시지 감지")
+        except LoginBlockedByWebsiteException:
+            raise
+        except Exception:
+            pass
+        raise Exception("로그인 실패: 페이지 URL 변경 없음 (타임아웃)")
+    except Exception as e:
+        logging.error(f"로그인 상태 확인 중 최종 예외 발생: {e}")
+        raise
+
+def do_login(driver: webdriver.Chrome) -> webdriver.Chrome:
+    """
+    메리어트 웹사이트에 자동으로 로그인합니다.
+    """
+    logging.info("메리어트 웹사이트 자동 로그인을 시작합니다 (do_login 함수 진입).")
+    login_url = "https://www.marriott.com/sign-in.mi"
+
+    try:
+        get_url_with_retry(driver, login_url, check_security_issues=True, force_cookie_consent_check=True)
+    except LoginBlockedByWebsiteException as lbwe:
+        logging.error(f"로그인 페이지 접근이 웹사이트에 의해 차단된 것으로 판단됩니다: {lbwe}")
+        raise
+    except SessionExpiredOnGetURLException:
+        logging.warning("로그인 페이지 접근 중 세션 만료 감지. 계속 진행합니다.")
+    except AccessDeniedOnGetURLException:
+        logging.error("로그인 페이지 접근 시 Access Denied 발생. 로그인 불가.")
+        raise
+    except Exception as e:
+        logging.error(f"로그인 페이지 접근 중 오류: {e}")
+        raise
+
+    email = os.getenv("MARRIOTT_EMAIL")
+    password = os.getenv("MARRIOTT_PASSWORD")
+    user_name_from_env = os.getenv("MARRIOTT_USER_NAME", "Changhwan")
+
+    if not email or not password:
+        logging.critical("환경 변수 MARRIOTT_EMAIL 또는 MARRIOTT_PASSWORD가 .env 파일에 설정되지 않았습니다.")
+        raise ValueError(".env 파일에서 로그인 정보를 찾을 수 없습니다. 스크립트를 종료합니다.")
+
+    logging.info(f"로그인 시도 계정: {email} (사용자 이름: {user_name_from_env} 확인 예정)")
+
+    _perform_login_steps(driver, email, password)
+
+    if _check_login_status(driver, user_name=user_name_from_env):
+        logging.info("로그인 성공 확인. 메인 페이지로 이동하여 세션 안정화를 시도합니다.")
+        try:
+            get_url_with_retry(driver, "https://www.marriott.com/ko/default.mi", force_cookie_consent_check=False)
+            if not is_session_valid(driver, user_name_from_env, timeout=LOGIN_SUCCESS_ELEMENT_TIMEOUT):
+                logging.error("메인 페이지 이동 후 세션이 유효하지 않게 되었습니다. 로그인 실패로 간주합니다.")
+                driver.save_screenshot(get_debug_filename("error_session_invalid_after_main_page_redirect"))
+                raise Exception("로그인 후 메인 페이지 이동 시 세션 유실")
+            logging.info("메인 페이지 이동 후에도 세션 유효함 확인.")
+        except Exception as e_main_nav:
+            logging.error(f"로그인 후 메인 페이지 이동 중 오류: {e_main_nav}")
+            driver.save_screenshot(get_debug_filename("error_main_page_navigation_after_login"))
+            raise
+
+        save_cookies(driver)
+        logging.info("로그인 절차가 성공적으로 완료되었고, 세션 쿠키가 저장되었습니다.")
+    else:
+        logging.error("do_login: _check_login_status에서 로그인 성공을 확인하지 못했습니다. 로그인 실패로 처리합니다.")
+        raise Exception("do_login: 로그인 최종 실패 (_check_login_status 실패)")
+
+    return driver
+# checker.py (메리어트 예약 포인트 변동 체커) - 수정본 2/2 (로그인 개선)
+
+# -----------------------------------------------------------------------------
+# (이전 파일에서 이어짐: 필수 라이브러리, 전역 상수, 로깅, 드라이버 초기화, 쿠키/세션, 로그인 함수 등)
+# -----------------------------------------------------------------------------
+
+# -----------------------------------------------------------------------------
+# 5. 예약 확인 관련 함수들
+# -----------------------------------------------------------------------------
+@retry(
+    stop=stop_after_attempt(RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=RETRY_WAIT_MULTIPLIER, max=RETRY_WAIT_MAX),
+    retry=retry_if_exception_type(WebDriverException),
+    reraise=True
+)
+def _navigate_to_my_reservations(driver: webdriver.Chrome):
+    """
+    '나의 예약' 페이지로 직접 URL을 통해 이동합니다.
+    """
+    logging.info("'나의 예약' 페이지로 이동을 시작합니다 (URL 직접 접속 방식)...")
+    my_reservations_url = "https://www.marriott.com/ko/loyalty/findReservationList.mi"
+    my_reservations_page_identifier_xpath = "//h1[contains(text(),'나의 예약') or contains(text(),'My Trips')]"
+    user_name_from_env = os.getenv("MARRIOTT_USER_NAME", "Changhwan")
+
+    # 0. 현재 페이지가 이미 '나의 예약' 페이지인지 확인 (URL 및 특정 요소로)
+    try:
+        if my_reservations_url in driver.current_url:
+            WebDriverWait(driver, SHORT_TIMEOUT / 4).until(
+                EC.visibility_of_element_located((By.XPATH, my_reservations_page_identifier_xpath))
+            )
+            logging.info("이미 '나의 예약' 페이지에 있습니다. 네비게이션을 건너뜁니다.")
+            WebDriverWait(driver, RESERVATION_LIST_TIMEOUT / 2).until(
+                 EC.presence_of_element_located((By.XPATH, "//div[@data-testid='upcomingtrips']//div[contains(@class, 'upcomingtrips')] | //div[@data-testid='upcomingtrips-empty-state-header']"))
+            )
+            logging.info("'나의 예약' 페이지의 주요 콘텐츠(예약 목록 또는 예약 없음 메시지)가 확인되었습니다.")
+            random_delay(min_seconds=2, max_seconds=5)
+            return
+    except TimeoutException:
+        logging.info("현재 URL은 '나의 예약'과 유사하나, 특정 요소 부재로 페이지 재접근을 시도합니다.")
+    except Exception as e_check:
+        logging.warning(f"현재 '나의 예약' 페이지 확인 중 오류: {e_check}. 페이지 재접근을 시도합니다.")
+
+    if not is_session_valid(driver, user_name_from_env, timeout=SESSION_CHECK_TIMEOUT):
+        logging.warning("'나의 예약' 페이지 이동 전 세션이 유효하지 않습니다. 재로그인을 시도합니다.")
+        driver.save_screenshot(get_debug_filename("warning_session_invalid_before_my_reservations_url_nav"))
+        do_login(driver)
+        logging.info("재로그인 성공 후 '나의 예약' 페이지로 이동을 계속합니다.")
+    else:
+        logging.info("'나의 예약' 페이지 이동 전 세션 유효함 확인.")
+
+    logging.debug(f"'나의 예약' 페이지로 직접 URL 이동 시도: {my_reservations_url}")
+    try:
+        get_url_with_retry(driver, my_reservations_url, check_security_issues=True, force_cookie_consent_check=False)
+        logging.info(f"'나의 예약' 페이지({my_reservations_url})로 성공적으로 이동했습니다.")
+    except (SessionExpiredOnGetURLException, AccessDeniedOnGetURLException) as sec_ex:
+        logging.error(f"'나의 예약' 페이지 이동 중 보안 관련 예외 발생: {sec_ex}. 재로그인 후 재시도 필요할 수 있음.")
+        driver.save_screenshot(get_debug_filename("error_security_issue_navigating_to_my_reservations_url"))
+        raise
+    except Exception as e_nav:
+        logging.error(f"'나의 예약' 페이지({my_reservations_url})로 이동 중 예기치 않은 오류: {e_nav}", exc_info=True)
+        driver.save_screenshot(get_debug_filename("error_unexpected_navigating_to_my_reservations_url"))
+        raise
+
+    try:
+        WebDriverWait(driver, RESERVATION_LIST_TIMEOUT).until(
+            EC.visibility_of_element_located((By.XPATH, my_reservations_page_identifier_xpath))
+        )
+        WebDriverWait(driver, RESERVATION_LIST_TIMEOUT).until(
+             EC.presence_of_element_located((By.XPATH, "//div[@data-testid='upcomingtrips']//div[contains(@class, 'upcomingtrips')] | //div[@data-testid='upcomingtrips-empty-state-header'] | //p[contains(text(),'예정된 예약이 없습니다')] | //div[contains(text(),'No upcoming trips')]"))
+        )
+        logging.info("'나의 예약' 페이지 로드 및 주요 콘텐츠 확인됨 (URL 직접 접속 후).")
+    except TimeoutException:
+        current_page_title = driver.title
+        current_page_url = driver.current_url
+        logging.error(f"'나의 예약' 페이지의 예상된 콘텐츠를 찾지 못했습니다 (URL 직접 접속 후). (현재 제목: {current_page_title}, URL: {current_page_url})")
+        driver.save_screenshot(get_debug_filename("error_my_reservations_page_content_not_found_url_nav"))
+        raise TimeoutException("'나의 예약' 페이지 로드 실패 또는 예상치 못한 페이지 구조 (URL 직접 접속 후).")
+    random_delay(min_seconds=2, max_seconds=5)
+
+import logging
+import random
+import time
+import os
+
+from selenium import webdriver
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import (
+    TimeoutException,
+    NoSuchElementException,
+    StaleElementReferenceException,
+    ElementClickInterceptedException
+)
+from selenium.webdriver.remote.webelement import WebElement # For type hinting
+
+# --- Global Constants ---
+RESERVATION_LIST_TIMEOUT = 20  # seconds, for waiting for the list of reservations
+SHORT_TIMEOUT = 10             # seconds, for waiting for individual elements like buttons or text
+TRIP_CARD_EXPAND_TIMEOUT = 10  # seconds, for waiting for card content to appear after expand
+DEBUG_DIR = "debug_screenshots" # Directory to save debug files
+
+# --- Helper Functions ---
+def get_debug_filename(base_name: str, reservation_number: str = None, extension: str = "png") -> str:
+    """Generates a filename for debug output."""
+    if not os.path.exists(DEBUG_DIR):
+        try:
+            os.makedirs(DEBUG_DIR)
+        except OSError as e:
+            logging.error(f"Error creating debug directory {DEBUG_DIR}: {e}")
+            # Fallback to current directory if creation fails
+            return f"{base_name}_{reservation_number}_{time.strftime('%Y%m%d_%H%M%S')}.{extension}"
+    timestamp = time.strftime("%Y%m%d_%H%M%S")
+    return os.path.join(DEBUG_DIR, f"{base_name}_{reservation_number}_{timestamp}.{extension}")
+
+def random_delay(min_seconds: float, max_seconds: float) -> None:
+    """Pauses execution for a random duration between min_seconds and max_seconds."""
+    time.sleep(random.uniform(min_seconds, max_seconds))
+
+def human_like_click(driver: webdriver.Chrome, element: WebElement) -> None:
+    """Attempts a click on an element, with a fallback to JavaScript click."""
+    try:
+        # Optional: Add a small delay or mouse movement simulation here if needed
+        # For now, direct click or JS click
+        element.click()
+        logging.debug(f"Clicked element: {element.tag_name} (text: '{element.text[:30].strip() if element.text else ''}')")
+    except ElementClickInterceptedException:
+        logging.warning(f"ElementClickInterceptedException for {element.tag_name}, trying JavaScript click.")
+        driver.execute_script("arguments[0].click();", element)
+    except Exception as e:
+        logging.error(f"Error during human_like_click on {element.tag_name}: {e}", exc_info=True)
+        # Optionally re-raise or handle as needed
+        raise
+
+# --- Custom Expected Condition ---
+class text_in_one_of_elements_contains_number:
+    """
+    An expectation for checking if the given number string is found
+    within the text of any of the elements located by the locator.
+    Returns the first matching WebElement if found, otherwise False.
+    Searches within the context of a given driver or parent element.
+    """
+    def __init__(self, locator: tuple, number_to_find: str):
+        self.locator = locator
+        self.number_to_find = str(number_to_find).strip().lower() # Normalize search string
+
+    def __call__(self, driver_or_element: webdriver.Chrome | WebElement) -> WebElement | bool:
+        try:
+            elements = driver_or_element.find_elements(*self.locator)
+            for element in elements:
+                element_text = element.text
+                if element_text: # Ensure text is not None
+                    # More sophisticated number extraction can be added here if needed
+                    # e.g., re.findall(r'\d+', element_text.lower())
+                    if self.number_to_find in element_text.strip().lower():
+                        logging.debug(f"Custom EC: Found number '{self.number_to_find}' in element text: '{element_text.strip()}'")
+                        return element  # Return the matching WebElement
+            return False
+        except StaleElementReferenceException:
+            logging.debug("Custom EC: StaleElementReferenceException encountered, retrying.")
+            return False
+        except Exception as e:
+            logging.error(f"Custom EC: Exception while searching for text: {e}")
+            return False
+
+def _find_and_click_view_modify_for_reservation(driver: webdriver.Chrome, reservation_number_to_find: str) -> bool:
+    """
+    '나의 예약' 목록에서 특정 예약 번호를 찾아 '객실 보기/변경' 버튼을 클릭합니다.
+    커스텀 Expected Condition을 사용하여 예약 번호 텍스트 로딩을 기다립니다.
+    """
+    logging.info(f"예약번호 '{reservation_number_to_find}'에 대한 '객실 보기/변경' 버튼 찾기 및 클릭 시작...")
+    reservation_card_xpath = "//div[@data-testid='upcomingtrips']//div[contains(@class, 'upcomingtrips') and contains(@class, 'color-scheme') and contains(@class, 'mb-5')]"
+    try:
+        logging.debug(f"예약 카드 목록 로드 대기 (선택자: {reservation_card_xpath}, 타임아웃: {RESERVATION_LIST_TIMEOUT}초)...")
+        WebDriverWait(driver, RESERVATION_LIST_TIMEOUT).until(
+            EC.presence_of_all_elements_located((By.XPATH, reservation_card_xpath))
+        )
+        reservation_cards = driver.find_elements(By.XPATH, reservation_card_xpath)
+        if not reservation_cards:
+            logging.warning("예정된 예약 카드를 찾지 못했습니다. '예약 없음' 상태일 수 있습니다.")
+            driver.save_screenshot(get_debug_filename("warning_no_reservation_cards_found", reservation_number_to_find))
+            return False
+        logging.info(f"총 {len(reservation_cards)}개의 예약 카드를 찾았습니다.")
+    except TimeoutException:
+        logging.error(f"예약 카드 목록을 시간 내에 찾지 못했습니다 (선택자: {reservation_card_xpath}).")
+        driver.save_screenshot(get_debug_filename("error_timeout_finding_reservation_cards", reservation_number_to_find))
+        return False
+    except Exception as e_card_find:
+        logging.error(f"예약 카드 목록 검색 중 예외 발생: {e_card_find}", exc_info=True)
+        driver.save_screenshot(get_debug_filename("error_exception_finding_reservation_cards", reservation_number_to_find))
+        return False
+
+    for card_index, card_element in enumerate(reservation_cards):
+        logging.debug(f"예약 카드 #{card_index + 1} 처리 중...")
+        try: # 개별 카드 처리를 위한 try 시작
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center', behavior: 'smooth'});", card_element)
+            random_delay(3.0, 5.0)
+            expand_button_xpath = ".//div[@data-testid='toggle' and @aria-expanded='false']"
+            try:
+                expand_button = WebDriverWait(card_element, SHORT_TIMEOUT / 2).until(
+                    EC.presence_of_element_located((By.XPATH, expand_button_xpath))
+                )
+                if expand_button.is_displayed() and expand_button.is_enabled():
+                    logging.debug(f"카드 #{card_index + 1}: 펼치기 버튼 발견. 클릭 시도.")
+                    human_like_click(driver, expand_button)
+                    WebDriverWait(card_element, TRIP_CARD_EXPAND_TIMEOUT).until(
+                        EC.visibility_of_element_located((By.CSS_SELECTOR, "span.trip-details__address, span.trip-details__confirmation--text"))
+                    )
+                    logging.info(f"카드 #{card_index + 1} 펼치기 성공 및 기본 내용 로드 확인됨.")
+
+                    card_html_filename = get_debug_filename(f"debug_card_content_card_{card_index+1}", reservation_number_to_find, "html")
+                    try:
+                        with open(card_html_filename, "w", encoding="utf-8") as f:
+                            f.write(card_element.get_attribute('outerHTML'))
+                        logging.info(f"카드 #{card_index + 1} HTML 저장: {card_html_filename}")
+                    except Exception as e_save_card_html:
+                        logging.error(f"카드 HTML 저장 실패: {e_save_card_html}")
+                    driver.save_screenshot(get_debug_filename(f"debug_screenshot_card_expanded_card_{card_index+1}", reservation_number_to_find))
+            except TimeoutException:
+                logging.info(f"카드 #{card_index + 1}: 펼치기 버튼({expand_button_xpath})을 시간 내에 찾을 수 없음. 이미 펼쳐져 있을 수 있음.")
+            except NoSuchElementException:
+                logging.info(f"카드 #{card_index + 1}: 펼치기 버튼({expand_button_xpath})을 찾을 수 없음. 이미 펼쳐져 있거나 구조가 다를 수 있음.")
+            except Exception as e_expand:
+                logging.warning(f"카드 #{card_index + 1} 펼치기 중 오류: {e_expand}.")
+                driver.save_screenshot(get_debug_filename(f"warning_card_expand_exception_card_{card_index+1}", reservation_number_to_find))
+
+            # 예약 번호 확인 (커스텀 Expected Condition 사용)
+            matching_confirmation_element = None
+            confirmation_span_candidates_locator = (By.XPATH, ".//span[contains(@class, 'trip-details__confirmation--number')]")
+            
+            try: # 예약번호 WebDriverWait을 위한 try
+                logging.debug(f"카드 #{card_index + 1}에서 예약번호 '{reservation_number_to_find}' 포함 요소 대기 (커스텀 EC 사용)...")
+                matching_confirmation_element = WebDriverWait(card_element, SHORT_TIMEOUT).until(
+                    text_in_one_of_elements_contains_number(confirmation_span_candidates_locator, reservation_number_to_find)
+                )
+
+                if matching_confirmation_element:
+                    logging.info(f"카드 #{card_index + 1}에서 예약번호 '{reservation_number_to_find}'를 찾았습니다 (커스텀 EC 사용).")
+                    # found_matching_confirmation = True # if 조건 자체가 확인
+
+                    view_modify_button_css = f"a.trip-details__cta--viewmodify[href*='confirmationNumber={reservation_number_to_find}']"
+                    try: # "객실 보기/변경" 버튼 클릭 및 후속 처리를 위한 try 시작
+                        logging.debug(f"'객실 보기/변경' 버튼 찾기 시도 (선택자: {view_modify_button_css})...")
+                        view_modify_button = WebDriverWait(card_element, SHORT_TIMEOUT).until(
+                            EC.element_to_be_clickable((By.CSS_SELECTOR, view_modify_button_css))
+                        )
+                        # ... (view_modify_button을 성공적으로 찾은 후) ...
+                        logging.info(f"예약번호 '{reservation_number_to_find}'에 대한 '객실 보기/변경' 버튼을 찾았습니다. 클릭 준비 중...")
+
+                        # 1. 아주 약간의 페이지 스크롤 (선택적 실행 - 기존 로직 유지 또는 강화)
+                        if random.random() < 0.7: # 70% 확률로 스크롤 실행
+                            scroll_amount_y = random.randint(40, 90) * random.choice([-1, 1]) 
+                            scroll_amount_x = random.randint(5, 25) * random.choice([-1, 1]) 
+                            logging.debug(f"[{reservation_number_to_find}] 클릭 전 약간의 스크롤 시도: Y축 {scroll_amount_y}px, X축 {scroll_amount_x}px")
+                            try:
+                                driver.execute_script(f"window.scrollBy({scroll_amount_x}, {scroll_amount_y});")
+                                random_delay(0.5, 1.2)
+                                driver.execute_script(f"window.scrollBy({-scroll_amount_x}, {-scroll_amount_y});") # 원래 위치로 복귀 또는 다른 위치로
+                                random_delay(0.4, 0.9)
+                            except Exception as e_scroll:
+                                logging.warning(f"[{reservation_number_to_find}] 스크롤 중 예외 발생: {e_scroll}")
+
+                        # 2. 마우스 커서 "주의 분산" 이동 (HTML 파일 기반의 실제적인 선택자 사용)
+                        actions = ActionChains(driver)
+                        try:
+                            # "주의 분산용" 대상 요소 선택 (card_element 내에서 클릭해도 안전한 요소)
+                            # findReservationList.mi.txt HTML 구조를 바탕으로 한 실제적인 예시 선택자들:
+                            decoy_selectors_in_card = [
+                                (By.CSS_SELECTOR, "h3.trip-card__hotel-name"),                             # 호텔 이름
+                                (By.CSS_SELECTOR, "span.trip-details__dates--data"),                      # 날짜 정보
+                                (By.CSS_SELECTOR, "span.trip-details__confirmation--text")                # "예약 번호" 텍스트 부분
+                            ]
+                            decoy_element = None
+                            # 현재 카드 내에서 "주의 분산용" 요소를 먼저 찾아봅니다.
+                            for decoy_type, decoy_val in decoy_selectors_in_card:
+                                try:
+                                    temp_decoy = card_element.find_element(decoy_type, decoy_val)
+                                    if temp_decoy.is_displayed():
+                                        decoy_element = temp_decoy
+                                        logging.debug(f"[{reservation_number_to_find}] 카드 내 '주의 분산'용 요소 찾음: {decoy_val}")
+                                        break
+                                except NoSuchElementException:
+                                    continue
+
+                            # 카드 내에서 못 찾았으면, 페이지의 다른 안전한 요소 (예: 페이지 상단 로고나 헤더의 텍스트)
+                            if not decoy_element:
+                                try:
+                                    # 페이지 상단 메리어트 로고 (예시 선택자)
+                                    decoy_element = driver.find_element(By.CSS_SELECTOR, "a.mh-header__logo")
+                                    if decoy_element.is_displayed():
+                                        logging.debug(f"[{reservation_number_to_find}] 페이지 상단 '주의 분산'용 요소 (로고) 찾음.")
+                                except NoSuchElementException:
+                                    logging.debug(f"[{reservation_number_to_find}] 추가 '주의 분산'용 요소도 찾지 못함.")
+                        
+                            if decoy_element:
+                                logging.debug(f"[{reservation_number_to_find}] 마우스를 '주의 분산' 요소로 이동 시도...")
+                                actions.move_to_element(decoy_element).perform()
+                                random_delay(0.8, 1.9) # "주의 분산" 요소 위에서 잠시 머무름
+
+                            # 클릭할 버튼으로 마우스 부드럽게 이동
+                            logging.debug(f"[{reservation_number_to_find}] 마우스를 클릭 대상 버튼으로 부드럽게 이동 시도...")
+                            actions.move_to_element(view_modify_button) 
+                            # 이동 중간에 몇 번의 미세한 추가 움직임 (선택적)
+                            for _ in range(random.randint(1, 3)): # 1~3번 정도 아주 약간씩 움직임
+                                actions.move_by_offset(random.randint(-7, 7), random.randint(-7, 7))
+                                actions.pause(random.uniform(0.05, 0.15))
+                            actions.perform() # 최종적으로 버튼 위로 이동 완료
+                            random_delay(0.7, 1.6) # 버튼 위에서 클릭 직전 짧은 최종 대기
+
+                        except Exception as e_mouse_action:
+                            logging.warning(f"[{reservation_number_to_find}] 클릭 전 마우스 액션 중 예외: {e_mouse_action}. 일반 클릭으로 진행.")
+
+                        # 3. 최종 클릭 전 매우 긴 대기 (기존 로직 유지, 시간은 상황에 따라 조절)
+                        delay_before_click_min = 12.0 
+                        delay_before_click_max = 28.0 
+                        logging.debug(f"[{reservation_number_to_find}] '객실 보기/변경' 버튼 최종 클릭 전, 사람 같은 긴 대기 ({delay_before_click_min}~{delay_before_click_max}초)...")
+                        random_delay(delay_before_click_min, delay_before_click_max)
+
+                        # --- 클릭 실행 (랜덤 오프셋 적용) ---
+                        logging.info(f"[{reservation_number_to_find}] 최종적으로 '객실 보기/변경' 버튼 클릭 실행!")
+                        try:
+                            button_size = view_modify_button.size
+                            width, height = button_size['width'], button_size['height']
+
+                            # 요소 내부의 랜덤한 위치 클릭 (너무 가장자리는 피하도록 중심부에 가깝게)
+                            # 예: 너비/높이의 중심에서 +/- 30% 범위 내에서 랜덤 선택
+                            # (버튼이 너무 작으면 이 범위는 조절 필요)
+                            x_offset_range = int(width * 0.3)
+                            y_offset_range = int(height * 0.3)
+
+                            # 중심을 기준으로 오프셋 계산 (버튼이 작으면 x_offset_range, y_offset_range가 0이 될 수 있음)
+                            # 안전하게 하기 위해, 오프셋 범위가 0이면 오프셋도 0으로 처리
+                            x_offset = random.randint(-x_offset_range, x_offset_range) if x_offset_range > 0 else 0
+                            y_offset = random.randint(-y_offset_range, y_offset_range) if y_offset_range > 0 else 0
+
+                            logging.debug(f"[{reservation_number_to_find}] 버튼 크기: {button_size}, 내부 랜덤 오프셋 ({x_offset}, {y_offset})으로 클릭 시도...")
+
+                            # ActionChains 객체를 새로 만들거나, 기존 actions에 이어서 사용
+                            # 여기서는 명확성을 위해 새로 만듭니다.
+                            click_actions = ActionChains(driver)
+                            # 먼저 버튼 요소의 기본 위치로 이동한 후, 계산된 오프셋만큼 추가 이동하여 클릭
+                            click_actions.move_to_element(view_modify_button).move_by_offset(x_offset, y_offset).click().perform()
+                            logging.info(f"[{reservation_number_to_find}] 버튼 내부 랜덤 오프셋으로 클릭 성공.")
+                            random_delay(1.0, 2.0) # 클릭 후 짧은 지연
+
+                        except Exception as e_final_click:
+                            logging.warning(f"[{reservation_number_to_find}] 버튼 내부 랜덤 오프셋 클릭 실패: {e_final_click}. 원래 human_like_click 시도.")
+                            human_like_click(driver, view_modify_button) # 기존 방식의 클릭 (백업)
+
+                        # --- 클릭 직후 Access Denied 확인 및 페이지 안정화 ---
+                        # (이하 StaleElementReferenceException 처리 및 Access Denied 확인 로직은 이전과 동일하게 유지)
+                        # logging.debug(f"[{reservation_number_to_find}] '객실 보기/변경' 클릭 후 페이지 안정화 및 Access Denied 확인을 위해 5-8초 대기...")
+                        # random_delay(5.0, 8.0) # 이 부분은 StaleElementReferenceException 처리 로직 내의 대기나, 
+                                               # "진짜 페이지 로드 기다리기" 방식으로 대체될 수 있습니다. 
+                                               # 현재는 StaleElementReferenceException 처리 로직이 우선합니다.
+ 
+                        # "Access Denied" 확인 로직 (이전에 논의된 내용)
+                        current_url = driver.current_url
+                        page_title = driver.title
+                        page_source = ""
+                        try:
+                            page_source = driver.page_source
+                        except Exception as e_get_source:
+                            logging.warning(f"[{reservation_number_to_find}] 클릭 후 페이지 소스 가져오기 실패: {e_get_source}.")
+                        
+                        logging.info(f"[{reservation_number_to_find}] 클릭 후 상태 확인. URL: {current_url}, Title: {page_title[:100]}")
+                        access_denied_keywords = ["access denied", "접근 거부", "you don't have permission to access"]
+                        reference_keyword = "reference #"
+                        page_title_lower = page_title.lower()
+                        page_source_lower = page_source.lower() if page_source else ""
+
+                        denied = False
+                        if "accessdenied" in current_url.lower():
+                            denied = True
+                            logging.warning(f"[{reservation_number_to_find}] URL에서 'accessdenied' 감지: {current_url}")
+                        if not denied:
+                            for keyword in access_denied_keywords:
+                                if keyword in page_title_lower:
+                                    denied = True; logging.warning(f"[{reservation_number_to_find}] 페이지 제목에서 '{keyword}' 감지."); break
+                                if page_source_lower and keyword in page_source_lower:
+                                    denied = True; logging.warning(f"[{reservation_number_to_find}] 페이지 내용에서 '{keyword}' 감지."); break
+                        if not denied and page_source_lower and reference_keyword in page_source_lower:
+                            denied = True; logging.warning(f"[{reservation_number_to_find}] 페이지 내용에서 '{reference_keyword}' 감지.")
+
+                        if denied:
+                            logging.error(f"[{reservation_number_to_find}] '객실 보기/변경' 클릭 후 'Access Denied' 페이지로 이동 감지됨 (정상 클릭 후 확인).")
+                            screenshot_filename = get_debug_filename(f"denied_after_click_card_{card_index+1}", reservation_number_to_find)
+                            driver.save_screenshot(screenshot_filename)
+                            if page_source:
+                                html_filename = get_debug_filename(f"denied_page_source_card_{card_index+1}", reservation_number_to_find, extension="html")
+                                try:
+                                    with open(html_filename, "w", encoding="utf-8") as f: f.write(page_source)
+                                    logging.info(f"Access Denied HTML 저장: {html_filename}")
+                                except Exception as e_save_html: logging.error(f"Access Denied HTML 저장 실패: {e_save_html}")
+                            return False # 이 예약 건 실패
+
+                        # Access Denied가 아니면 성공으로 간주
+                        logging.info(f"[{reservation_number_to_find}] '객실 보기/변경' 클릭 및 페이지 확인 성공 (Access Denied 아님).")
+                        return True # 함수 전체 성공!
+
+                    except StaleElementReferenceException as e_stale:
+                        # human_like_click 직후 StaleElementReferenceException이 발생하면 이리로 옵니다.
+                        # 이는 클릭으로 인해 페이지가 즉시 변경되었음을 강력히 시사합니다.
+                        logging.warning(f"[{reservation_number_to_find}] '객실 보기/변경' 클릭 직후 StaleElementReferenceException 발생: {e_stale}. Access Denied 가능성 확인합니다.")
+                        
+                        # 잠시 후 페이지 상태를 다시 확인하여 Access Denied 여부 판단
+                        random_delay(2.0, 4.0) # 상태 파악을 위한 짧은 추가 대기
+                        current_url = driver.current_url
+                        page_title = driver.title
+                        page_source = ""
+                        try:
+                            page_source = driver.page_source
+                        except Exception as e_get_source_stale:
+                            logging.warning(f"[{reservation_number_to_find}] Stale 발생 후 페이지 소스 가져오기 실패: {e_get_source_stale}.")
+
+                        logging.info(f"[{reservation_number_to_find}] Stale 발생 후 상태 확인. URL: {current_url}, Title: {page_title[:100]}")
+                        access_denied_keywords = ["access denied", "접근 거부", "you don't have permission to access"]
+                        reference_keyword = "reference #"
+                        page_title_lower = page_title.lower()
+                        page_source_lower = page_source.lower() if page_source else ""
+                        
+                        denied_after_stale = False
+                        if "accessdenied" in current_url.lower():
+                            denied_after_stale = True; logging.warning(f"[{reservation_number_to_find}] Stale 후 URL에서 'accessdenied' 감지: {current_url}")
+                        if not denied_after_stale:
+                            for keyword in access_denied_keywords:
+                                if keyword in page_title_lower:
+                                    denied_after_stale = True; logging.warning(f"[{reservation_number_to_find}] Stale 후 페이지 제목에서 '{keyword}' 감지."); break
+                                if page_source_lower and keyword in page_source_lower:
+                                    denied_after_stale = True; logging.warning(f"[{reservation_number_to_find}] Stale 후 페이지 내용에서 '{keyword}' 감지."); break
+                        if not denied_after_stale and page_source_lower and reference_keyword in page_source_lower:
+                            denied_after_stale = True; logging.warning(f"[{reservation_number_to_find}] Stale 후 페이지 내용에서 '{reference_keyword}' 감지.")
+
+                        if denied_after_stale:
+                            logging.error(f"[{reservation_number_to_find}] StaleElementReferenceException 후 'Access Denied' 페이지로 이동 확인됨.")
+                            screenshot_filename = get_debug_filename(f"denied_after_stale_card_{card_index+1}", reservation_number_to_find)
+                            driver.save_screenshot(screenshot_filename)
+                            if page_source: # page_source를 성공적으로 가져왔다면 저장 시도
+                                html_filename = get_debug_filename(f"denied_page_source_stale_card_{card_index+1}", reservation_number_to_find, extension="html")
+                                try:
+                                    with open(html_filename, "w", encoding="utf-8") as f: f.write(page_source)
+                                    logging.info(f"Stale 후 Access Denied HTML 저장: {html_filename}")
+                                except Exception as e_save_html_stale: logging.error(f"Stale 후 Access Denied HTML 저장 실패: {e_save_html_stale}")
+                        else:
+                            # Stale은 발생했지만, 명시적인 Access Denied 키워드는 못 찾은 경우
+                            logging.error(f"[{reservation_number_to_find}] StaleElementReferenceException 발생했으나, 명시적인 Access Denied 키워드는 찾지 못함. 현재 페이지 확인 필요.")
+                            driver.save_screenshot(get_debug_filename(f"stale_but_not_explicitly_denied_card_{card_index+1}", reservation_number_to_find))
+                        return False # Stale 발생 시 우선 실패 처리
+
+                    except TimeoutException:
+                        logging.error(f"예약번호 '{reservation_number_to_find}'의 '객실 보기/변경' 버튼을 찾았으나 클릭할 수 없거나 시간 초과 (선택자: {view_modify_button_css}).")
+                        driver.save_screenshot(get_debug_filename(f"error_timeout_clicking_view_modify_btn_card_{card_index+1}", reservation_number_to_find))
+                        return False # 이 예약번호에 대한 처리 실패
+                    except Exception as e_btn_click: # StaleElementReferenceException 외의 다른 예외들
+                        logging.error(f"'객실 보기/변경' 버튼 클릭 또는 Access Denied 확인 중 예외: {e_btn_click}", exc_info=True)
+                        driver.save_screenshot(get_debug_filename(f"error_exception_clicking_view_modify_btn_card_{card_index+1}", reservation_number_to_find))
+                        return False # 이 예약번호에 대한 처리 실패
+            
+            except TimeoutException:
+                logging.info(f"카드 #{card_index + 1}에서 예약번호 '{reservation_number_to_find}'를 시간 내에 찾지 못했습니다 (커스텀 EC). 다음 카드를 확인합니다.")
+            except Exception as e_confirm_find:
+                logging.error(f"카드 #{card_index + 1}에서 예약번호 검색 중 예외 발생: {e_confirm_find}", exc_info=True)
+                driver.save_screenshot(get_debug_filename(f"error_confirm_num_exception_card_{card_index+1}", reservation_number_to_find))
+        
+        except Exception as e_card_processing: # 개별 카드 처리 중 발생한 다른 모든 예외
+            logging.error(f"카드 #{card_index + 1} 처리 중 예외 발생: {e_card_processing}", exc_info=True)
+            driver.save_screenshot(get_debug_filename(f"error_card_processing_card_{card_index+1}", reservation_number_to_find))
+            # 이 카드는 건너뛰고 다음 카드를 시도합니다. (continue는 for 루프에서 암시적으로 발생)
+
+    # for 루프가 모두 실행되었으나, 위에서 return True 나 return False로 함수가 종료되지 않은 경우
+    # (즉, 모든 카드를 확인했지만 해당 reservation_number_to_find를 못 찾았거나,
+    #  찾았지만 if matching_confirmation_element: 블록에 진입하지 못한 경우 - 이 경우는 거의 없음,
+    #  또는 예약번호를 찾았지만 버튼클릭 try-except 에서 return False가 안된 경우 - 이것도 거의 없음)
+    logging.error(f"모든 예약 카드를 확인했으나 예약번호 '{reservation_number_to_find}'에 대한 '객실 보기/변경' 버튼을 찾거나 클릭하지 못했습니다.")
+    driver.save_screenshot(get_debug_filename("error_view_modify_btn_not_found_all_cards", reservation_number_to_find))
+    return False
+
+@retry(
+    stop=stop_after_attempt(RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=RETRY_WAIT_MULTIPLIER, max=RETRY_WAIT_MAX),
+    retry=retry_if_exception_type(WebDriverException),
+    reraise=True
+)
+def _click_modify_rooms_button(driver: webdriver.Chrome, reservation_number: str):
+    """
+    예약 상세 페이지에서 '객실 수정하기' 버튼을 클릭합니다.
+    (roomdetail.txt, roomreview.txt, button3.txt 참고)
+    """
+    logging.info(f"[{reservation_number}] 예약 상세 페이지에서 '객실 수정하기' 버튼 클릭 시도...")
+    # roomdetail.txt, button3.txt 참고
+    # button3.txt: <button type="button" class="m-button-s m-button-primary ... data-tracking-description="Modify" ...><span class="">객실 수정하기</span></button>
+    modify_button_selectors = [
+        {"by": By.XPATH, "value": "//button[contains(@class, 'm-button-primary') and @data-tracking-description='Modify' and (.//span[normalize-space()='객실 수정하기'] or normalize-space()='객실 수정하기')]", "desc": "XPath data-tracking-description='Modify' and text"},
+        {"by": By.XPATH, "value": "//button[contains(@class, 'm-button-primary') and (.//span[normalize-space()='객실 수정하기'] or normalize-space()='객실 수정하기')]", "desc": "XPath primary button with text"},
+        {"by": By.CSS_SELECTOR, "value": "button.m-button-primary[data-tracking-description='Modify']", "desc": "CSS primary button with data-tracking-description"},
+        {"by": By.LINK_TEXT, "value": "객실 수정하기", "desc": "Link text"}, # roomreview.txt 에도 유사한 링크가 있을 수 있음
+        {"by": By.PARTIAL_LINK_TEXT, "value": "수정하기", "desc": "Partial link text"}
+    ]
+
+    try:
+        # 페이지 로드 확인 (roomdetail.txt 에서 확인 번호가 보이는지 확인)
+        logging.debug(f"[{reservation_number}] '객실 수정하기' 버튼 클릭 전 페이지 확인 요소 대기...")
+        WebDriverWait(driver, RESERVATION_PAGE_LOAD_TIMEOUT).until(
+            EC.visibility_of_element_located((By.XPATH, f"//span[@class='value' and normalize-space()='{reservation_number}'] | //div[contains(text(),'{reservation_number}')]")) # roomreview.txt 참고
+        )
+        logging.info(f"[{reservation_number}] 예약 상세 페이지 로드 확인됨 (예약번호 표시).")
+    except TimeoutException:
+        logging.warning(f"[{reservation_number}] 예약 상세 페이지의 확인 요소를 시간 내에 찾지 못했습니다. 버튼 클릭을 계속 시도합니다.")
+        driver.save_screenshot(get_debug_filename("warning_reservation_detail_page_load_timeout", reservation_number))
+    except Exception as e_page_check:
+        logging.error(f"[{reservation_number}] 예약 상세 페이지 확인 중 오류: {e_page_check}. 버튼 클릭을 계속 시도합니다.")
+
+    button_clicked = False
+    modify_button_element = None
+    for selector_info in modify_button_selectors:
+        by_type, selector_value, description = selector_info["by"], selector_info["value"], selector_info["desc"]
+        try:
+            logging.debug(f"[{reservation_number}] '객실 수정하기' 버튼 찾기 시도 ({description}: {selector_value})...")
+            modify_button_element = WebDriverWait(driver, DEFAULT_TIMEOUT).until(
+                EC.element_to_be_clickable((by_type, selector_value))
+            )
+            if modify_button_element.is_displayed() and modify_button_element.is_enabled():
+                random_delay(5.0, 8.0)                
+                logging.info(f"[{reservation_number}] '객실 수정하기' 버튼 ({description}) 발견. 사람처럼 클릭 시도.")
+                human_like_click(driver, modify_button_element) # 사람처럼 클릭
+                random_delay(5.0, 8.0)
+                button_clicked = True
+                break
+            else:
+                logging.debug(f"[{reservation_number}] 버튼 ({description}) 찾았으나 표시/활성화 안됨.")
+        except TimeoutException:
+            logging.debug(f"[{reservation_number}] '객실 수정하기' 버튼 ({description}) 시간 내에 찾지 못함.")
+        except Exception as e: # ElementClickInterceptedException 포함
+            logging.warning(f"[{reservation_number}] '객실 수정하기' 버튼 ({description}) 처리 중 예외: {e}")
+
+    if not button_clicked:
+        logging.error(f"[{reservation_number}] 모든 방법으로 '객실 수정하기' 버튼을 클릭하지 못했습니다.")
+        driver.save_screenshot(get_debug_filename("error_click_modify_rooms_button_failed_all", reservation_number))
+        raise TimeoutException(f"[{reservation_number}] '객실 수정하기' 버튼 클릭 최종 실패")
+
+    logging.info(f"[{reservation_number}] '객실 수정하기' 버튼 클릭 완료. 요금 목록 페이지 로드를 기다립니다...")
+    random_delay(4.5, 7.0) # 페이지 이동 및 요금 로드 대기 시간 증가
+
+    # 요금 목록 페이지 로드 확인 (roomdata.txt 참고)
+    expected_rate_page_elements = [
+        (By.XPATH, "//title[contains(text(),'요금 목록 메뉴 수정하기') or contains(text(),'Modify Rate List Menu')]"), # roomdata.txt 참고
+        (By.CSS_SELECTOR, "div.rate-card-container"), # roomdata.txt 참고
+        (By.CSS_SELECTOR, "div[data-component-name='room-card-genr']"), # roomdata.txt 참고
+        (By.XPATH, "//h1[contains(text(),'객실 및 요금 선택') or contains(text(),'Select Room & Rate')]")
+    ]
+    rate_page_loaded = False
+    for i, (by_type, selector) in enumerate(expected_rate_page_elements):
+        try:
+            logging.debug(f"[{reservation_number}] 요금 목록 페이지 로드 확인 시도 #{i+1} (선택자: {selector})...")
+            WebDriverWait(driver, RESERVATION_PAGE_LOAD_TIMEOUT).until(
+                EC.visibility_of_element_located((by_type, selector))
+            )
+            logging.info(f"[{reservation_number}] 요금 목록 페이지 로드 확인됨 (선택자 '{selector}' 발견).")
+            rate_page_loaded = True
+            break
+        except TimeoutException:
+            logging.debug(f"[{reservation_number}] 요금 목록 페이지 확인 요소 '{selector}'를 시간 내에 찾지 못했습니다.")
+        except Exception as e_rate_page_el:
+            logging.warning(f"[{reservation_number}] 요금 목록 페이지 확인 요소 '{selector}' 검색 중 오류: {e_rate_page_el}")
+
+    if not rate_page_loaded:
+        current_title = driver.title
+        logging.error(f"[{reservation_number}] '객실 수정하기' 클릭 후 요금 목록 페이지의 예상 콘텐츠를 찾지 못했습니다. (현재 제목: {current_title})")
+        driver.save_screenshot(get_debug_filename("error_rate_list_page_content_not_found", reservation_number))
+        raise TimeoutException(f"[{reservation_number}] 요금 목록 페이지 로드 실패 또는 예상치 못한 페이지 구조.")
+    random_delay(min_seconds=2, max_seconds=5)
+
+
+def _parse_points_text(points_text: str) -> int | None:
+    """포인트 텍스트 문자열에서 숫자만 추출하여 정수형으로 변환합니다."""
+    if not points_text:
+        return None
+    # 숫자와 쉼표(,)만 남기고 다른 문자는 제거
+    cleaned_text = re.sub(r'[^\d,]', '', points_text)
+    # 쉼표(,) 제거
+    cleaned_text = cleaned_text.replace(',', '')
+    if cleaned_text.isdigit():
+        return int(cleaned_text)
+    else:
+        logging.warning(f"포인트 텍스트 '{points_text}'에서 유효한 숫자를 파싱하지 못했습니다 (정리 후: '{cleaned_text}').")
+        return None
+
+@retry(
+    stop=stop_after_attempt(RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=RETRY_WAIT_MULTIPLIER, max=RETRY_WAIT_MAX),
+    retry=retry_if_exception_type(WebDriverException),
+    reraise=True
+)
+def _extract_points_from_rate_list_page(driver: webdriver.Chrome, reservation_number: str, config: dict) -> int | None:
+    """
+    요금 목록 페이지에서 현재 예약에 필요한 포인트를 추출합니다.
+    (roomdata.txt, selectedroom.txt 참고)
+    """
+    logging.info(f"[{reservation_number}] 요금 목록 페이지에서 포인트 추출 시작...")
+    # selectedroom.txt: <span class="room-rate">56,000</span>
+    # roomdata.txt: <div class="rate-card-container" data-component-name="room-card-genr">
+    #               <span class="room-rate">...</span>
+    default_point_selectors = [
+        # 가장 구체적인 선택자부터 시도
+        {"by": By.XPATH, "value": "//div[contains(@class, 'card-wrapper') and .//button[contains(@class, 'cta-select-room') and contains(@class, 'selected')]]//span[contains(@class, 'room-rate')]", "desc": "선택된 객실 카드 내의 room-rate (더 구체적)"},
+        {"by": By.CSS_SELECTOR, "value": "div.card-wrapper button.selected span.room-rate", "desc": "선택된 버튼이 있는 카드 내의 room-rate"}, # selectedroom.txt 의 selected 버튼과 연관
+        {"by": By.XPATH, "value": "//div[contains(@class, 'rate-content-container') and descendant::*[contains(text(),'선택됨') or contains(text(),'Selected')]]//span[contains(@class,'room-rate')]", "desc": "선택됨 텍스트 포함 컨테이너 내부 room-rate"},
+        {"by": By.CSS_SELECTOR, "value": "span.room-rate", "desc": "CSS span.room-rate (일반)"},
+        {"by": By.XPATH, "value": "//div[contains(@class,'rate-content')]//span[contains(@class,'room-rate')]", "desc": "XPath rate-content 내부 room-rate"},
+        {"by": By.CSS_SELECTOR, "value": "span[data-testid='points-value'], div[data-testid='points-value']", "desc": "CSS data-testid points-value"},
+        {"by": By.XPATH, "value": "//span[contains(text(),'포인트')]/preceding-sibling::span[contains(@class,'room-rate') or contains(@class,'points') or number(translate(normalize-space(text()), ',', '')) > 0]", "desc": "XPath '포인트' 이전 형제 숫자"},
+        {"by": By.XPATH, "value": "//div[contains(text(),'포인트')]/parent::*/descendant::span[number(translate(normalize-space(text()), ',', '')) > 0][1]", "desc": "XPath '포인트' 부모 하위 첫번째 숫자 span"}
+    ]
+    point_selectors_config = config.get("point_selectors", []) # config.yaml에서 선택자 오버라이드 가능
+    selectors_to_use = point_selectors_config if point_selectors_config else default_point_selectors
+    logging.debug(f"[{reservation_number}] 사용할 포인트 선택자 목록: {selectors_to_use}")
+
+    extracted_points_values = []
+
+    for selector_info in selectors_to_use:
+        by_type_str = selector_info.get("by", "CSS_SELECTOR").upper()
+        by_type = getattr(By, by_type_str, By.CSS_SELECTOR) # 문자열을 By 객체로 변환
+        selector_value = selector_info.get("value")
+        description = selector_info.get("desc", f"{by_type_str} {selector_value}")
+
+        if not selector_value:
+            logging.warning(f"[{reservation_number}] 설정된 포인트 선택자 정보에 'value'가 없습니다: {selector_info}")
+            continue
+
+        try:
+            logging.debug(f"[{reservation_number}] 포인트 요소 찾기 시도 ({description}, 타임아웃: {POINT_ELEMENT_TIMEOUT}초)...")
+            point_elements = WebDriverWait(driver, POINT_ELEMENT_TIMEOUT).until(
+                EC.presence_of_all_elements_located((by_type, selector_value))
+            )
+            if not point_elements:
+                logging.debug(f"[{reservation_number}] 포인트 요소 ({description})를 찾지 못했습니다.")
+                continue
+
+            logging.info(f"[{reservation_number}] 포인트 요소 ({description}) {len(point_elements)}개 발견.")
+            for i, element in enumerate(point_elements):
+                if element.is_displayed(): # 화면에 보이는 요소만 처리
+                    current_text = element.text.strip()
+                    logging.debug(f"[{reservation_number}] 요소 #{i+1} ({description}) 텍스트: '{current_text}'")
+                    # 부모 요소에 "포인트" 또는 "point" 텍스트가 있는지 추가 확인 (선택 사항)
+                    try:
+                        parent_element = element.find_element(By.XPATH, "./ancestor::div[contains(@class,'rate-content-container') or contains(@class,'rate-info-block') or contains(@class,'rate-details')][1]")
+                        parent_text_lower = parent_element.text.lower()
+                        if "포인트" in parent_text_lower or "point" in parent_text_lower or "투숙" in parent_text_lower or "/ night" in parent_text_lower:
+                            logging.debug(f"[{reservation_number}] 요소 #{i+1}의 부모 요소에서 '포인트' 관련 텍스트 확인됨.")
+                        else:
+                            # 부모 텍스트에 포인트 관련 단어가 없어도 일단 파싱 시도
+                            logging.debug(f"[{reservation_number}] 요소 #{i+1}의 부모 요소에서 '포인트' 관련 텍스트 미확인. 그래도 파싱 시도.")
+                    except Exception:
+                        # 부모 요소 확인 중 오류 발생해도 일단 파싱 시도
+                        logging.debug(f"[{reservation_number}] 요소 #{i+1}의 부모 요소 확인 중 오류. 그래도 파싱 시도.")
+                        pass # 오류 발생 시에도 파싱은 계속 진행
+
+                    points = _parse_points_text(current_text)
+                    if points is not None and points > 0: # 유효한 포인트 값인지 (0보다 큰지)
+                        logging.info(f"[{reservation_number}] 유효한 포인트 값 추출 성공: {points} (선택자: {description}, 텍스트: '{current_text}')")
+                        extracted_points_values.append(points)
+                    else:
+                        logging.debug(f"[{reservation_number}] 요소 #{i+1} ({description}) 텍스트 '{current_text}'에서 유효 포인트 파싱 실패.")
+                else:
+                    logging.debug(f"[{reservation_number}] 요소 #{i+1} ({description})는 화면에 표시되지 않음.")
+
+            # 추출된 포인트 값들 중 가장 낮은 값을 선택 (일반적으로 최저가 옵션)
+            # 또는 설정에 따라 다른 로직 적용 가능
+            if extracted_points_values:
+                final_points_value = min(extracted_points_values) if extracted_points_values else None
+                if final_points_value:
+                    logging.info(f"[{reservation_number}] 최종 추출된 포인트 값: {final_points_value} (후보: {extracted_points_values})")
+                    return final_points_value
+                else:
+                    logging.warning(f"[{reservation_number}] 포인트 후보는 있었으나 최종 값 선택 실패: {extracted_points_values}")
+        except TimeoutException:
+            logging.debug(f"[{reservation_number}] 포인트 요소 ({description})를 시간 내에 찾지 못했습니다.")
+        except Exception as e:
+            logging.warning(f"[{reservation_number}] 포인트 추출 중 ({description}) 예외 발생: {e}", exc_info=True)
+            driver.save_screenshot(get_debug_filename(f"error_extracting_points_{description.replace(' ', '_')}", reservation_number))
+
+    logging.error(f"[{reservation_number}] 모든 선택자로 시도했으나 요금 목록 페이지에서 유효한 포인트를 추출하지 못했습니다.")
+    driver.save_screenshot(get_debug_filename("error_failed_to_extract_points_all_selectors", reservation_number))
+    return None
+
+def _simulate_human_browsing(driver: webdriver.Chrome):
+    """사람과 유사한 웹 브라우징 동작을 시뮬레이션합니다."""
+    try:
+        # 현재 페이지의 높이 얻기
+        page_height = driver.execute_script("return Math.max(document.body.scrollHeight, document.documentElement.scrollHeight)")
+        viewport_height = driver.execute_script("return window.innerHeight")
+        
+        if page_height > viewport_height:
+            # 스크롤 행동 결정 (100% 확률로 어떤 스크롤은 함)
+            scroll_type = random.choices(
+                ["slow_scroll", "fast_scroll", "random_jumps"],
+                weights=[0.7, 0.2, 0.1],  # 70% 느린 스크롤, 20% 빠른 스크롤, 10% 무작위 점프
+                k=1
+            )[0]
+            
+            if scroll_type == "slow_scroll":
+                logging.debug("자연스러운 느린 스크롤 시뮬레이션 중...")
+                # 느린 스크롤: 여러 단계의 작은 스크롤
+                scroll_count = random.randint(5, 10)  # 5-10회 스크롤
+                for i in range(scroll_count):
+                    scroll_amount = random.randint(100, 400)  # 100-400px 사이 스크롤
+                    driver.execute_script(f"window.scrollBy(0, {scroll_amount});")
+                    time.sleep(random.uniform(0.8, 1.5))  # 스크롤 사이 지연
+                
+                # 확률적으로 다시 맨 위로 스크롤
+                if random.random() < 0.6:  # 60% 확률
+                    time.sleep(random.uniform(1.0, 2.0))
+                    driver.execute_script("window.scrollTo(0, 0);")
+                    time.sleep(random.uniform(0.5, 1.0))
+            
+            elif scroll_type == "fast_scroll":
+                logging.debug("빠른 페이지 스캔 스크롤 시뮬레이션 중...")
+                # 빠른 스크롤: 페이지 끝까지 빠르게 이동 후 다시 위로
+                steps = random.randint(3, 5)  # 3-5단계로 나누어 스크롤
+                for step in range(steps):
+                    scroll_to = int(page_height * (step + 1) / steps)
+                    driver.execute_script(f"window.scrollTo(0, {scroll_to});")
+                    time.sleep(random.uniform(0.8, 1.5))
+                
+                time.sleep(random.uniform(1.0, 2.0))
+                driver.execute_script("window.scrollTo(0, 0);")
+                time.sleep(random.uniform(0.8, 1.2))
+            
+            else:  # random_jumps
+                logging.debug("무작위 스크롤 점프 시뮬레이션 중...")
+                # 무작위 점프: 페이지 내에서 무작위 위치로 3-5회 점프
+                jumps = random.randint(3, 5)
+                for _ in range(jumps):
+                    random_position = random.randint(0, page_height)
+                    driver.execute_script(f"window.scrollTo(0, {random_position});")
+                    time.sleep(random.uniform(1.0, 2.5))
+        
+        # 무작위 요소에 마우스 호버 시도
+        try:
+            elements_to_try = [
+                "a", "button", "h1", "h2", "div.m-button", 
+                "span.room-rate", "div.rate-card-container"
+            ]
+            element_selector = random.choice(elements_to_try)
+            elements = driver.find_elements(By.CSS_SELECTOR, element_selector)
+            
+            visible_elements = []
+            for element in elements:
+                try:
+                    if element.is_displayed():
+                        visible_elements.append(element)
+                except:
+                    pass
+            
+            if visible_elements and random.random() < 0.6:  # 60% 확률로 실행
+                target_element = random.choice(visible_elements)
+                actions = ActionChains(driver)
+                actions.move_to_element(target_element)
+                actions.pause(random.uniform(0.8, 2.0))  # 요소 위에서 멈춤
+                
+                # 약간의 미세 움직임 추가
+                for _ in range(random.randint(1, 3)):
+                    actions.move_by_offset(random.randint(-10, 10), random.randint(-10, 10))
+                    actions.pause(random.uniform(0.2, 0.5))
+                
+                actions.perform()
+                logging.debug(f"요소 '{element_selector}' 호버 및 미세 움직임 시뮬레이션 완료")
+                time.sleep(random.uniform(0.8, 1.5))
+        
+        except Exception as e_hover:
+            logging.debug(f"마우스 호버 시뮬레이션 중 무시할 수 있는 오류: {e_hover}")
+    
+    except Exception as e:
+        logging.debug(f"사람 브라우징 시뮬레이션 중 오류 (무시됨): {e}")
+
+
+@retry(
+    stop=stop_after_attempt(RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=RETRY_WAIT_MULTIPLIER, max=RETRY_WAIT_MAX),
+    retry=retry_if_exception_type(WebDriverException),
+    reraise=True
+)
+def _progressive_access_to_rate_list_page(driver: webdriver.Chrome, reservation_config: dict):
+    """
+    예약 상세 페이지로 점진적으로 접근하는 강화된 방법입니다.
+    실제 URL 패턴을 사용한 단계별 접근으로 봇 탐지를 우회합니다.
+    """
+    reservation_number = reservation_config.get("confirmation_number")
+    property_id = reservation_config.get("property_id", "")
+    check_in_date = reservation_config.get("check_in_date", "")
+    check_out_date = reservation_config.get("check_out_date", "")
+    user_name_from_env = os.getenv("MARRIOTT_USER_NAME", "Changhwan")
+    
+    logging.info(f"[{reservation_number}] 예약 상세 페이지로 점진적 URL 접근을 시작합니다...")
+    
+    # 1. 세션 유효성 검사 및 필요시 재로그인
+    if not is_session_valid(driver, user_name_from_env, timeout=SESSION_CHECK_TIMEOUT):
+        logging.warning(f"[{reservation_number}] 세션이 유효하지 않습니다. 재로그인을 시도합니다.")
+        driver.save_screenshot(get_debug_filename("warning_session_invalid_before_progressive_access", reservation_number))
+        do_login(driver)
+        random_delay(3.0, 5.0)
+    else:
+        logging.info(f"[{reservation_number}] 세션 유효성 확인됨.")
+    
+    # 2. 메인 페이지 방문 (세션 안정화)
+    try:
+        logging.info(f"[{reservation_number}] 메인 페이지 방문으로 세션 안정화 시도...")
+        get_url_with_retry(driver, "https://www.marriott.com/ko/default.mi", check_security_issues=True, force_cookie_consent_check=False)
+        random_delay(3.0, 6.0)
+        
+        # 세션 안정화 후 쿠키 저장
+        save_cookies(driver)
+        logging.info(f"[{reservation_number}] 메인 페이지 방문 후 쿠키 저장 완료.")
+        
+        # 사람과 같은 브라우징 행동 시뮬레이션
+        _simulate_human_browsing(driver)
+        random_delay(2.0, 4.0)
+    except Exception as e_main:
+        logging.error(f"[{reservation_number}] 메인 페이지 방문 중 오류: {e_main}. 계속 진행합니다.")
+    
+    # 3. '나의 예약' 페이지 방문
+    try:
+        logging.info(f"[{reservation_number}] '나의 예약' 페이지로 이동 시도...")
+        get_url_with_retry(driver, "https://www.marriott.com/ko/loyalty/findReservationList.mi", check_security_issues=True, force_cookie_consent_check=False)
+        
+        # '나의 예약' 페이지 로드 확인
+        WebDriverWait(driver, RESERVATION_LIST_TIMEOUT).until(
+            EC.presence_of_element_located((By.XPATH, "//h1[contains(text(),'나의 예약') or contains(text(),'My Trips')]"))
+        )
+        
+        # 최소 한 개 이상의 예약 카드 또는 '예약 없음' 상태 확인
+        WebDriverWait(driver, RESERVATION_LIST_TIMEOUT).until(
+            EC.presence_of_element_located((By.XPATH, "//div[@data-testid='upcomingtrips']//div[contains(@class, 'upcomingtrips')] | //div[@data-testid='upcomingtrips-empty-state-header'] | //p[contains(text(),'예정된 예약이 없습니다')] | //div[contains(text(),'No upcoming trips')]"))
+        )
+        
+        logging.info(f"[{reservation_number}] '나의 예약' 페이지 로드 확인됨.")
+        
+        # 사람처럼 예약 페이지 살펴보기
+        _simulate_human_browsing(driver)
+        random_delay(4.0, 7.0)
+    except Exception as e_trips:
+        logging.error(f"[{reservation_number}] '나의 예약' 페이지 로드 중 오류: {e_trips}")
+        driver.save_screenshot(get_debug_filename("error_loading_my_trips_page", reservation_number))
+        
+        # 오류 발생 시 세션 유효성 재확인
+        if not is_session_valid(driver, user_name_from_env):
+            logging.warning(f"[{reservation_number}] '나의 예약' 페이지 로드 실패 후 세션 무효 확인. 재로그인...")
+            do_login(driver)
+            # 다시 메인 페이지 방문으로 세션 안정화
+            get_url_with_retry(driver, "https://www.marriott.com/ko/default.mi", check_security_issues=False, force_cookie_consent_check=False)
+            random_delay(3.0, 5.0)
+        raise # 재시도를 위해 예외 다시 발생
+    
+    # 4. 예약 상세 페이지로 직접 접근
+    try:
+        # 먼저 중간 페이지 방문 (봇 탐지 회피)
+        intermediate_pages = [
+            "https://www.marriott.com/ko/credit-cards.mi",
+            "https://www.marriott.com/ko/marriott-brands/mobile-app.mi"
+        ]
+        random_page = random.choice(intermediate_pages)
+        logging.info(f"[{reservation_number}] 중간 페이지 방문 (봇 탐지 회피): {random_page}")
+        get_url_with_retry(driver, random_page, check_security_issues=False, force_cookie_consent_check=False)
+        
+        # 중간 페이지에서 사람처럼 행동
+        _simulate_human_browsing(driver)
+        random_delay(4.0, 6.0)
+        
+        logging.info(f"[{reservation_number}] 예약 상세 페이지로 직접 URL 접근 시도...")
+        
+        # 예약 상세 페이지 URL 구성 (실제 패턴 적용)
+        reservation_detail_url = f"https://www.marriott.com/ko/reservation/upcomingReservation.mi?confirmationNumber={reservation_number}&tripId={reservation_number}"
+        
+        # property_id가 있으면 추가
+        if property_id:
+            reservation_detail_url += f"&propertyId={property_id}"
+        
+        reservation_detail_url += "&isMax=false"
+        
+        get_url_with_retry(driver, reservation_detail_url, check_security_issues=True, force_cookie_consent_check=False)
+        
+        # 예약 상세 페이지 로드 확인
+        WebDriverWait(driver, RESERVATION_PAGE_LOAD_TIMEOUT).until(
+            EC.visibility_of_element_located((By.XPATH, f"//span[@class='value' and normalize-space()='{reservation_number}'] | //div[contains(text(),'{reservation_number}')]"))
+        )
+        
+        logging.info(f"[{reservation_number}] 예약 상세 페이지 로드 확인됨.")
+        
+        # 대기 시간 추가 및 페이지에서 사용자처럼 행동
+        _simulate_human_browsing(driver)
+        random_delay(3.0, 6.0)
+    except Exception as e_detail:
+        logging.error(f"[{reservation_number}] 예약 상세 페이지 로드 중 오류: {e_detail}")
+        driver.save_screenshot(get_debug_filename("error_loading_reservation_detail", reservation_number))
+        
+        # 세션 유효성 재확인
+        if not is_session_valid(driver, user_name_from_env):
+            logging.warning(f"[{reservation_number}] 예약 상세 페이지 로드 실패 후 세션 무효 확인. 재로그인...")
+            do_login(driver)
+            # 다시 메인 페이지 방문으로 세션 안정화
+            get_url_with_retry(driver, "https://www.marriott.com/ko/default.mi", check_security_issues=False, force_cookie_consent_check=False)
+            random_delay(3.0, 5.0)
+        raise # 재시도를 위해 예외 다시 발생
+    
+    # 5. 요금 목록 페이지로 이동하는 방법 변경
+    try:
+        logging.info(f"[{reservation_number}] 요금 목록 페이지로 이동을 위한 준비...")
+        
+        # 객실 수정하기 버튼 찾기 및 클릭
+        modify_buttons = driver.find_elements(By.XPATH, "//button[contains(@class, 'm-button-primary') and (contains(@data-tracking-description, 'Modify') or .//span[contains(text(), '수정하기')] or contains(text(), '수정하기'))]")
+        
+        if modify_buttons:
+            for btn in modify_buttons:
+                if btn.is_displayed() and btn.is_enabled():
+                    logging.info(f"[{reservation_number}] '객실 수정하기' 버튼 발견, 클릭 시도...")
+                    # 클릭 전 조금 더 오래 대기
+                    random_delay(5.0, 8.0)
+                    
+                    # JavaScript 클릭으로 시도
+                    try:
+                        driver.execute_script("arguments[0].scrollIntoView({block: 'center'});", btn)
+                        random_delay(1.0, 2.0)
+                        driver.execute_script("arguments[0].click();", btn)
+                        logging.info(f"[{reservation_number}] '객실 수정하기' 버튼 JavaScript 클릭 성공.")
+                        
+                        # 클릭 후 대기
+                        random_delay(5.0, 8.0)
+                        
+                        # 성공 확인
+                        try:
+                            WebDriverWait(driver, RESERVATION_PAGE_LOAD_TIMEOUT).until(
+                                EC.presence_of_element_located((By.XPATH, "//title[contains(text(),'요금 목록 메뉴 수정하기') or contains(text(),'Modify Rate List Menu')] | //div[contains(@class, 'rate-card-container')] | //span[contains(@class, 'room-rate')]"))
+                            )
+                            logging.info(f"[{reservation_number}] 요금 목록 페이지 로드 확인됨 (버튼 클릭 후).")
+                            return True
+                        except Exception as e_load:
+                            logging.warning(f"[{reservation_number}] 버튼 클릭 후 요금 목록 페이지 로드 확인 실패: {e_load}")
+                    except Exception as e_click:
+                        logging.warning(f"[{reservation_number}] 버튼 JavaScript 클릭 실패: {e_click}")
+            
+            # 버튼 클릭 실패 시 직접 URL로 시도
+            logging.warning(f"[{reservation_number}] 객실 수정하기 버튼 클릭 실패, 직접 URL 접근으로 전환...")
+        
+        # 요금 목록 페이지로 직접 URL 접근
+        logging.info(f"[{reservation_number}] 요금 목록 페이지로 직접 URL 접근 시도...")
+        
+        # 다른 중간 페이지 방문 (봇 탐지 회피)
+        random_page = random.choice(intermediate_pages)
+        logging.info(f"[{reservation_number}] 요금 목록 페이지 이동 전 중간 페이지 방문: {random_page}")
+        get_url_with_retry(driver, random_page, check_security_issues=False, force_cookie_consent_check=False)
+        
+        # 중간 페이지에서 사람처럼 행동
+        _simulate_human_browsing(driver)
+        random_delay(3.0, 6.0)
+        
+        # ISO 형식의 날짜 설정
+        check_in_iso = ""
+        check_out_iso = ""
+        length_of_stay = 1
+        
+        if check_in_date and check_out_date:
+            try:
+                # YYYY-MM-DD 형식을 ISO 형식으로 변환
+                check_in_iso = f"{check_in_date}T00:00:00.000Z"
+                check_out_iso = f"{check_out_date}T00:00:00.000Z"
+                
+                # 숙박 일수 계산
+                from datetime import datetime
+                check_in_dt = datetime.strptime(check_in_date, "%Y-%m-%d")
+                check_out_dt = datetime.strptime(check_out_date, "%Y-%m-%d")
+                length_of_stay = (check_out_dt - check_in_dt).days
+            except Exception as e_date:
+                logging.warning(f"[{reservation_number}] 날짜 변환 중 오류: {e_date}. 기본값 사용.")
+        
+        # 요금 목록 페이지 URL 구성 방법 1: 기본 URL
+        rate_list_url = f"https://www.marriott.com/ko/reservation/lookupReservation.mi"
+        
+        # 자바스크립트로 navigator 속성 변경 (중요)
+        driver.execute_script("""
+        Object.defineProperty(navigator, 'webdriver', {
+            get: () => undefined
+        });
+        
+        // 웹 드라이버 감지 방지
+        if (window.navigator.webdriver === undefined) {
+            console.log("WebDriver flag successfully masked");
+        }
+        
+        // Selenium 플래그 제거
+        delete window.cdc_adoQpoasnfa76pfcZLmcfl_Array;
+        delete window.cdc_adoQpoasnfa76pfcZLmcfl_Promise;
+        delete window.cdc_adoQpoasnfa76pfcZLmcfl_Symbol;
+        """)
+        
+        # 자바스크립트로 직접 URL 이동 (중요 - 헤더 수정 효과)
+        driver.execute_script(f"window.location.href = '{rate_list_url}';")
+        
+        # 페이지 로드 대기
+        WebDriverWait(driver, DEFAULT_TIMEOUT).until(
+            lambda d: d.execute_script('return document.readyState') == 'complete'
+        )
+        
+        # 예약 조회 페이지에서 예약 번호 입력하기
+        try:
+            # 예약 번호 입력
+            wait_time = random.uniform(3.0, 5.0)
+            logging.info(f"[{reservation_number}] 예약 조회 페이지 로드 후 {wait_time:.1f}초 대기...")
+            time.sleep(wait_time)
+            
+            # 직접 URL로 시도
+            url_for_direct = f"https://www.marriott.com/ko/reservation/modifyRateListMenu.mi?tripId={reservation_number}&confirmationNumber={reservation_number}"
+            
+            if property_id:
+                url_for_direct += f"&propertyId={property_id}"
+            else:
+                url_for_direct += "&propertyId=none"
+            
+            if check_in_iso and check_out_iso:
+                url_for_direct += f"&checkInDate={check_in_iso}&checkOutDate={check_out_iso}&lengthOfStay={length_of_stay}"
+            
+            url_for_direct += "&isRedemption=true&childCount=0&childAges=&adultCount=2&numRooms=1&isERS=false&guestsCount=2&clusterCode=none&corporateCode=&propertyCurrency=KRW"
+            
+            # 자바스크립트로 URL 이동 (중요!)
+            logging.info(f"[{reservation_number}] 요금 목록 페이지로 직접 이동 시도 (JavaScript 사용)...")
+            driver.execute_script(f"window.location.href = '{url_for_direct}';")
+            
+            # 페이지 로드 대기
+            WebDriverWait(driver, RESERVATION_PAGE_LOAD_TIMEOUT).until(
+                lambda d: d.execute_script('return document.readyState') == 'complete'
+            )
+            random_delay(5.0, 8.0)
+            
+            # 요금 목록 페이지 로드 확인
+            rate_page_check_selectors = [
+                "//title[contains(text(),'요금 목록 메뉴 수정하기') or contains(text(),'Modify Rate List Menu')]",
+                "//div[contains(@class, 'rate-card-container')]",
+                "//span[contains(@class, 'room-rate')]"
+            ]
+            
+            rate_page_loaded = False
+            for selector in rate_page_check_selectors:
+                try:
+                    WebDriverWait(driver, RESERVATION_PAGE_LOAD_TIMEOUT / 2).until(
+                        EC.presence_of_element_located((By.XPATH, selector))
+                    )
+                    rate_page_loaded = True
+                    logging.info(f"[{reservation_number}] 요금 목록 페이지 로드 확인됨 (요소: '{selector}').")
+                    break
+                except Exception:
+                    continue
+            
+            if rate_page_loaded:
+                # 자연스러운 사용자 행동 시뮬레이션
+                _simulate_human_browsing(driver)
+                random_delay(3.0, 5.0)
+                
+                logging.info(f"[{reservation_number}] 요금 목록 페이지로 접근 성공!")
+                return True
+            else:
+                # 현재 페이지 상태 확인
+                current_url = driver.current_url
+                page_title = driver.title
+                logging.error(f"[{reservation_number}] 요금 목록 페이지 로드 확인 실패. URL: {current_url}, 제목: {page_title}")
+                driver.save_screenshot(get_debug_filename("error_rate_page_not_loaded", reservation_number))
+                
+                # 현재 페이지에 오류 메시지가 있는지 확인
+                error_messages = driver.find_elements(By.XPATH, "//div[contains(text(), '시스템에 문제가 발생했습니다')]")
+                if error_messages:
+                    for error in error_messages:
+                        if error.is_displayed():
+                            logging.error(f"[{reservation_number}] 화면에 오류 메시지 표시: '{error.text}'")
+                            
+                            # 오류 화면 HTML 저장 (디버깅용)
+                            html_filename = get_debug_filename("error_system_message", reservation_number, "html")
+                            try:
+                                with open(html_filename, "w", encoding="utf-8") as f:
+                                    f.write(driver.page_source)
+                                logging.info(f"[{reservation_number}] 오류 페이지 소스 저장: {html_filename}")
+                            except Exception as e_save:
+                                logging.error(f"[{reservation_number}] 페이지 소스 저장 실패: {e_save}")
+                
+                raise Exception(f"[{reservation_number}] 요금 목록 페이지 로드를 확인할 수 없습니다.")
+                
+        except Exception as e_direct:
+            logging.error(f"[{reservation_number}] 직접 URL 접근 중 오류: {e_direct}")
+            driver.save_screenshot(get_debug_filename("error_direct_url_access", reservation_number))
+            raise
+            
+    except Exception as e_rate_page:
+        logging.error(f"[{reservation_number}] 요금 목록 페이지 직접 접근 중 오류: {e_rate_page}")
+        driver.save_screenshot(get_debug_filename("error_rate_page_direct_access", reservation_number))
+        
+        # 세션 유효성 재확인
+        if not is_session_valid(driver, user_name_from_env):
+            logging.warning(f"[{reservation_number}] 요금 목록 페이지 접근 실패 후 세션 무효 확인. 재로그인...")
+            do_login(driver)
+        raise  # 재시도를 위해 예외 다시 발생
+
+@retry(
+    stop=stop_after_attempt(RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=RETRY_WAIT_MULTIPLIER * 2, max=RETRY_WAIT_MAX * 2), # 개별 예약 확인은 더 긴 대기 시간 허용
+    retry=retry_if_exception_type((WebDriverException, TimeoutException)), # TimeoutException도 재시도 대상에 포함
+    reraise=True
+)
+def check_reservation(driver: webdriver.Chrome, reservation_config: dict, global_config: dict) -> tuple[bool, int | None, int | None]:
+    """
+    단일 예약 건에 대해 포인트 변동을 확인합니다. 
+    점진적 접근 방식 사용 및 오류 처리 강화.
+    """
+    reservation_number = reservation_config.get("confirmation_number")
+    hotel_name = reservation_config.get("hotel_name", "N/A") # config.yaml 에 호텔 이름 추가 가능
+    original_points = reservation_config.get("points") # config.yaml 에 저장된 기존 포인트
+    user_name_from_env = os.getenv("MARRIOTT_USER_NAME", "Changhwan")
+
+    logging.info(f"--- [{reservation_number} ({hotel_name})] 예약 확인 시작 (기존 포인트: {original_points}) ---")
+
+    try:
+        # 0. 세션 유효성 검사 및 필요시 재로그인
+        if not is_session_valid(driver, user_name_from_env, timeout=SESSION_CHECK_TIMEOUT):
+            logging.warning(f"[{reservation_number}] check_reservation 시작 시 세션이 유효하지 않습니다. 재로그인을 시도합니다.")
+            driver.save_screenshot(get_debug_filename("warning_session_invalid_at_check_reservation_start", reservation_number))
+            do_login(driver)
+            random_delay(4.0, 7.0)  # 로그인 후 더 긴 대기
+            logging.info(f"[{reservation_number}] 재로그인 성공.")
+            
+            # 세션 안정화를 위한 메인 페이지 방문
+            get_url_with_retry(driver, "https://www.marriott.com/ko/default.mi", check_security_issues=False, force_cookie_consent_check=False)
+            random_delay(3.0, 5.0)
+        else:
+            logging.info(f"[{reservation_number}] check_reservation 시작 시 세션 유효함 확인.")
+
+        # 1. 점진적 접근 방식으로 요금 목록 페이지 접근
+        _progressive_access_to_rate_list_page(driver, reservation_config)
+
+        # 2. 요금 목록 페이지에서 포인트 추출
+        current_points = _extract_points_from_rate_list_page(driver, reservation_number, global_config)
+
+        if current_points is None:
+            logging.error(f"[{reservation_number}] 현재 필요 포인트를 추출하지 못했습니다.")
+            return False, original_points, None
+
+        logging.info(f"[{reservation_number}] 포인트 확인 완료: 기존 {original_points}, 현재 {current_points}")
+        return True, original_points, current_points # 성공, 기존 포인트, 현재 포인트
+
+    except SessionExpiredOnGetURLException:
+        logging.warning(f"[{reservation_number}] 세션 만료 감지. 재로그인 후 재시도합니다.")
+        try:
+            do_login(driver)
+            random_delay(3.0, 5.0)
+            logging.info(f"[{reservation_number}] 세션 만료 후 재로그인 성공. 세션 안정화 중...")
+            
+            # 세션 안정화를 위한 메인 페이지 방문
+            get_url_with_retry(driver, "https://www.marriott.com/ko/default.mi", check_security_issues=False, force_cookie_consent_check=False)
+            random_delay(3.0, 5.0)
+            
+            # 재시도: 점진적 접근으로 요금 목록 페이지 접근
+            _progressive_access_to_rate_list_page(driver, reservation_config)
+            
+            current_points = _extract_points_from_rate_list_page(driver, reservation_number, global_config)
+            if current_points is not None:
+                logging.info(f"[{reservation_number}] 재로그인 후 포인트 확인 성공: 기존 {original_points}, 현재 {current_points}")
+                return True, original_points, current_points
+            else:
+                logging.error(f"[{reservation_number}] 재로그인 후에도 포인트 추출 실패.")
+                return False, original_points, None
+        except Exception as e_relogin:
+            logging.error(f"[{reservation_number}] 세션 만료 후 재로그인 과정 중 오류: {e_relogin}", exc_info=True)
+            driver.save_screenshot(get_debug_filename("error_relogin_after_session_expired", reservation_number))
+            raise  # 재시도 로직에 의해 처리되도록
+    except (AccessDeniedOnGetURLException, LoginBlockedByWebsiteException) as sec_ex:
+        logging.error(f"[{reservation_number}] 접근 거부 또는 로그인 차단 감지: {sec_ex}", exc_info=True)
+        driver.save_screenshot(get_debug_filename(f"error_security_issue_during_check_reservation", reservation_number))
+        
+        # 세션 초기화 및 재로그인 시도
+        try:
+            logging.info(f"[{reservation_number}] 보안 이슈 후 브라우저 쿠키 삭제 및 재로그인 시도...")
+            driver.delete_all_cookies()
+            random_delay(1.0, 2.0)
+            
+            # 메인 페이지로 이동 후 재로그인
+            driver.get("https://www.marriott.com/ko/default.mi")
+            WebDriverWait(driver, DEFAULT_TIMEOUT).until(
+                lambda d: d.execute_script('return document.readyState') == 'complete'
+            )
+            random_delay(3.0, 5.0)
+            
+            do_login(driver)
+            random_delay(3.0, 5.0)
+            
+            # 재시도: 점진적 접근으로 요금 목록 페이지 접근
+            _progressive_access_to_rate_list_page(driver, reservation_config)
+            
+            current_points = _extract_points_from_rate_list_page(driver, reservation_number, global_config)
+            if current_points is not None:
+                logging.info(f"[{reservation_number}] 보안 이슈 후 쿠키 초기화 및 재로그인으로 포인트 확인 성공: 기존 {original_points}, 현재 {current_points}")
+                return True, original_points, current_points
+            else:
+                logging.error(f"[{reservation_number}] 보안 이슈 해결 시도 후에도 포인트 추출 실패.")
+                return False, original_points, None
+        except Exception as e_security_recovery:
+            logging.error(f"[{reservation_number}] 보안 이슈 복구 시도 중 오류: {e_security_recovery}", exc_info=True)
+            raise  # 재시도 로직에 의해 처리되도록
+    except Exception as e:
+        logging.error(f"[{reservation_number}] 예약 확인 중 예기치 않은 오류 발생: {e}", exc_info=True)
+        driver.save_screenshot(get_debug_filename(f"error_unexpected_in_check_reservation", reservation_number))
+        
+        # 세션 상태 확인
+        if not is_session_valid(driver, user_name_from_env):
+            logging.warning(f"[{reservation_number}] 예외 발생 후 세션이 유효하지 않음을 확인. 세션 복구 시도...")
+            try:
+                # 메인 페이지로 이동 후 재로그인
+                driver.get("https://www.marriott.com/ko/default.mi")
+                WebDriverWait(driver, DEFAULT_TIMEOUT).until(
+                    lambda d: d.execute_script('return document.readyState') == 'complete'
+                )
+                random_delay(3.0, 5.0)
+                
+                do_login(driver)
+            except Exception as e_recovery:
+                logging.error(f"[{reservation_number}] 세션 복구 시도 실패: {e_recovery}")
+        
+        return False, original_points, None  # 일반 오류 시 실패로 처리하고 다음 예약으로 넘어감
+
+# -----------------------------------------------------------------------------
+# 6. 메인 실행 로직
+# -----------------------------------------------------------------------------
+def main():
+    """스크립트의 메인 실행 함수입니다."""
+    setup_logging() # 로깅 설정은 Part 1에 정의됨
+    logging.info("============================================================")
+    logging.info(" Marriott 예약 포인트 변동 체커 스크립트 시작")
+    logging.info("============================================================")
+    start_time = time.time()
+
+    # 이전 실행의 임시 사용자 데이터 디렉토리 정리
+    cleaned_old_dirs = False
+    for item in os.listdir(os.getcwd()):
+        if item.startswith(USER_DATA_DIR_BASE) and os.path.isdir(os.path.join(os.getcwd(), item)):
+            dir_to_remove = os.path.join(os.getcwd(), item)
+            logging.info(f"이전 실행의 임시 사용자 데이터 디렉토리 '{dir_to_remove}' 삭제 시도...")
+            try:
+                shutil.rmtree(dir_to_remove)
+                logging.info(f"이전 임시 사용자 데이터 디렉토리 '{dir_to_remove}' 삭제 완료.")
+                cleaned_old_dirs = True
+            except PermissionError:
+                logging.warning(f"이전 임시 사용자 데이터 디렉토리 '{dir_to_remove}' 삭제 실패: 권한 문제.")
+            except OSError as e_rm:
+                logging.error(f"이전 임시 사용자 데이터 디렉토리 '{dir_to_remove}' 삭제 실패: {e_rm}")
+    if not cleaned_old_dirs:
+        logging.info(f"삭제할 이전 임시 사용자 데이터 디렉토리 ('{USER_DATA_DIR_BASE}' 시작)를 찾지 못했습니다.")
+
+    if send_alert.__name__ == 'send_alert_dummy': # send_alert 함수는 Part 1에서 정의됨
+        logging.warning("'bot.py'의 'send_alert' 함수가 임포트되지 않았습니다. 콘솔 알림만 제공됩니다 (main에서 재확인).")
+    else:
+        logging.info("'bot.py'에서 'send_alert' 함수를 성공적으로 임포트했습니다 (main에서 재확인).")
+
+    driver = None
+    current_user_data_dir_for_cleanup = None
+    config_updated = False # config.yaml 파일 업데이트 여부 플래그
+
+    try:
+        # config.yaml 파일 로드
+        try:
+            with open("config.yaml", "r", encoding="utf-8") as f:
+                config_data = yaml.safe_load(f)
+            if not config_data or "reservations" not in config_data:
+                logging.critical("'config.yaml' 파일이 비어있거나 'reservations' 키가 없습니다.")
+                return
+            logging.info("'config.yaml' 파일을 성공적으로 로드했습니다.")
+        except FileNotFoundError:
+            logging.critical("'config.yaml' 파일을 찾을 수 없습니다.")
+            return
+        except yaml.YAMLError as ye:
+            logging.critical(f"'config.yaml' 파일 파싱 중 오류 발생: {ye}.")
+            return
+
+        # 좀 더 많은 재시도 및 timeout 설정
+        retry_count = 0
+        max_driver_retries = 3
+        
+        while retry_count < max_driver_retries:
+            try:
+                # 웹 드라이버 초기화 (Part 1에 정의된 init_driver 함수 사용)
+                driver, current_user_data_dir_for_cleanup = init_driver()
+                # 웹 드라이버 초기화 성공
+                break  # 성공하면 루프 종료
+            except Exception as e_driver_init:
+                retry_count += 1
+                logging.error(f"웹 드라이버 초기화 시도 {retry_count}/{max_driver_retries} 실패: {e_driver_init}")
+                
+                if retry_count >= max_driver_retries:
+                    logging.critical(f"웹 드라이버 초기화 최대 재시도 횟수({max_driver_retries}회) 초과. 스크립트를 종료합니다.")
+                    raise
+                
+                # 재시도 전 임시 디렉토리 정리 시도
+                if current_user_data_dir_for_cleanup and os.path.exists(current_user_data_dir_for_cleanup):
+                    try:
+                        shutil.rmtree(current_user_data_dir_for_cleanup)
+                        logging.info(f"실패한 웹 드라이버의 임시 디렉토리 '{current_user_data_dir_for_cleanup}' 정리 완료.")
+                    except Exception as e_cleanup:
+                        logging.warning(f"임시 디렉토리 정리 실패: {e_cleanup}")
+                
+                # 재시도 전 대기
+                wait_time = 10 * (retry_count)  # 점점 더 길게 대기
+                logging.info(f"웹 드라이버 초기화 재시도를 위해 {wait_time}초 대기...")
+                time.sleep(wait_time)
+
+        # 쿠키 로드 및 세션 확인, 필요시 로그인
+        login_retry_count = 0
+        max_login_retries = 3
+        
+        while login_retry_count < max_login_retries:
+            try:
+                if not load_cookies_and_check_session(driver):
+                    logging.info("저장된 유효한 세션이 없어 새로 로그인합니다.")
+                    do_login(driver)
+                    random_delay(5.0, 8.0)  # 로그인 후 긴 대기 시간
+                    logging.info("새로운 로그인 및 세션 쿠키 저장 완료.")
+                else:
+                    logging.info("저장된 세션 쿠키를 사용하여 성공적으로 세션을 복원했습니다.")
+                break  # 성공하면 루프 종료
+            except Exception as e_login:
+                login_retry_count += 1
+                logging.error(f"로그인 시도 {login_retry_count}/{max_login_retries} 실패: {e_login}")
+                
+                if login_retry_count >= max_login_retries:
+                    logging.critical(f"로그인 최대 재시도 횟수({max_login_retries}회) 초과. 스크립트를 종료합니다.")
+                    raise
+                
+                # 실패 후 브라우저 상태 초기화
+                try:
+                    driver.delete_all_cookies()
+                    driver.get("about:blank")
+                    logging.info("로그인 재시도 전 브라우저 상태 초기화 완료.")
+                except Exception as e_reset:
+                    logging.warning(f"브라우저 상태 초기화 중 오류: {e_reset}")
+                
+                # 재시도 전 대기
+                wait_time = 15 * (login_retry_count)  # 점점 더 길게 대기
+                logging.info(f"로그인 재시도를 위해 {wait_time}초 대기...")
+                time.sleep(wait_time)
+
+        # 세션 안정화를 위해 메인 페이지 방문
+        try:
+            logging.info("세션 안정화를 위해 메인 페이지 방문...")
+            get_url_with_retry(driver, "https://www.marriott.com/ko/default.mi", check_security_issues=False, force_cookie_consent_check=False)
+            random_delay(3.0, 5.0)
+        except Exception as e_main:
+            logging.warning(f"메인 페이지 방문 중 오류 (무시됨): {e_main}")
+
+        reservations_to_check = config_data.get("reservations", [])
+        if not reservations_to_check:
+            logging.info("확인할 예약 목록이 'config.yaml'에 없습니다.")
+        else:
+            logging.info(f"총 {len(reservations_to_check)}개의 예약에 대한 확인을 시작합니다.")
+
+        # 각 예약 건에 대해 포인트 변동 확인
+        for i, res_config in enumerate(reservations_to_check):
+            reservation_number = res_config.get("confirmation_number")
+            if not reservation_number:
+                logging.warning(f"{i+1}번째 예약 설정에 'confirmation_number'가 없습니다. 건너뜁니다.")
+                continue
+
+            logging.info(f"--- {i+1}/{len(reservations_to_check)}번째 예약 확인 시작: {reservation_number} ---")
+            # config.yaml 에서 개별 예약 재시도 횟수 설정 가능 (기본값: 전역 RETRY_ATTEMPTS)
+            max_retries_for_reservation = config_data.get("max_retries_per_reservation", RETRY_ATTEMPTS)
+            success_this_reservation = False
+            original_points_val = res_config.get("points")
+            new_points_val = None
+
+            for attempt in range(1, max_retries_for_reservation + 1):
+                try:
+                    logging.info(f"[{reservation_number}] 처리 시도 #{attempt}/{max_retries_for_reservation}...")
+                    
+                    # 세션 유효성 검사 및 필요시 재로그인
+                    user_name_from_env = os.getenv("MARRIOTT_USER_NAME", "Changhwan")
+                    if not is_session_valid(driver, user_name_from_env, timeout=SESSION_CHECK_TIMEOUT):
+                        logging.warning(f"[{reservation_number}] 처리 시도 #{attempt} 전 세션이 유효하지 않습니다. 재로그인을 시도합니다.")
+                        try:
+                            do_login(driver)
+                            random_delay(5.0, 8.0)
+                            # 세션 안정화를 위한 메인 페이지 방문
+                            get_url_with_retry(driver, "https://www.marriott.com/ko/default.mi", check_security_issues=False, force_cookie_consent_check=False)
+                            random_delay(3.0, 5.0)
+                        except Exception as e_login_attempt:
+                            logging.error(f"[{reservation_number}] 처리 시도 #{attempt} 전 재로그인 실패: {e_login_attempt}")
+                            if attempt == max_retries_for_reservation:
+                                raise
+                            continue  # 이번 시도 건너뛰고 다음 시도로
+                    
+                    success, original_points, new_points = check_reservation(driver, res_config, config_data)
+                    original_points_val = original_points  # check_reservation에서 반환된 값으로 업데이트
+                    new_points_val = new_points
+
+                    if success:
+                        success_this_reservation = True
+                        if new_points is not None and original_points != new_points:
+                            logging.warning(f"🚨 포인트 변동 감지! 예약번호: {reservation_number}, 호텔: {res_config.get('hotel_name', 'N/A')}, 기존: {original_points}, 새 포인트: {new_points}")
+                            # 알림 URL 생성 (예약 상세 페이지)
+                            alert_url = f"https://www.marriott.com/ko/reservation/findReservationDetail.mi?confirmationNumber={reservation_number}"
+                            send_alert(reservation_number, original_points, new_points, alert_url)
+                            # config.yaml 업데이트를 위해 새 포인트 저장
+                            res_config["points"] = new_points  # 'current_points' 대신 'points'로 통일
+                            res_config["last_checked_points"] = new_points  # 마지막 확인된 포인트 기록
+                            res_config["last_checked_timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            config_updated = True
+                        elif new_points is not None:  # 포인트 변동 없음
+                            logging.info(f"[{reservation_number}] 포인트 변동 없음 (기존: {original_points}, 현재: {new_points}).")
+                            res_config["last_checked_points"] = new_points
+                            res_config["last_checked_timestamp"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                            config_updated = True  # 마지막 확인 시간 업데이트를 위해
+                        else:  # new_points가 None인 경우 (추출 실패)
+                            logging.error(f"[{reservation_number}] check_reservation은 성공했으나 new_points가 None입니다.")
+                        break  # 현재 예약 처리 성공, 다음 예약으로
+                    else:  # success가 False인 경우
+                        logging.warning(f"[{reservation_number}] 예약 처리 실패 (시도 #{attempt}). 남은 시도: {max_retries_for_reservation - attempt}")
+                        if attempt == max_retries_for_reservation:
+                            logging.error(f"[{reservation_number}] 모든 시도({max_retries_for_reservation}회) 실패.")
+                            driver.save_screenshot(get_debug_filename(f"critical_all_attempts_failed_for_reservation", reservation_number))
+                        else:
+                            # 재시도 전 지연 및 세션 안정화 시도
+                            delay_seconds = config_data.get("delay_between_retries_seconds", 10)
+                            delay_max = config_data.get("delay_between_retries_seconds_max", 20)
+                            delay_actual = delay_seconds + (attempt * 5)  # 시도가 늘수록 대기 시간 증가
+                            if delay_actual > delay_max:
+                                delay_actual = delay_max
+                            
+                            logging.info(f"[{reservation_number}] 재시도 전 {delay_actual}초 대기 및 세션 안정화 시도...")
+                            time.sleep(delay_actual)
+                            
+                            try:
+                                # 세션 안정화를 위한 메인 페이지 방문
+                                get_url_with_retry(driver, "https://www.marriott.com/ko/default.mi", check_security_issues=False, force_cookie_consent_check=False)
+                                random_delay(3.0, 5.0)
+                                
+                                if not is_session_valid(driver, user_name_from_env):
+                                    logging.warning(f"[{reservation_number}] 재시도 전 세션이 유효하지 않습니다. 재로그인...")
+                                    do_login(driver)
+                                    random_delay(5.0, 8.0)
+                            except Exception as e_stabilize:
+                                logging.error(f"[{reservation_number}] 재시도 전 세션 안정화 실패: {e_stabilize}")
+                except LoginBlockedByWebsiteException as lbwe_main:
+                    logging.critical(f"[{reservation_number}] 처리 중 로그인 차단 예외 발생 (main 루프): {lbwe_main}. 스크립트를 중단합니다.")
+                    raise  # 최상위에서 처리하여 스크립트 종료
+                except Exception as e_res_loop:
+                    logging.error(f"[{reservation_number}] 예약 처리 루프 중 예기치 않은 오류 (시도 #{attempt}): {e_res_loop}", exc_info=True)
+                    driver.save_screenshot(get_debug_filename(f"error_unexpected_in_reservation_loop_attempt_{attempt}", reservation_number))
+                    
+                    # 브라우저 상태 점검 및 필요시 세션 복구
+                    try:
+                        # 현재 URL 확인
+                        current_url = driver.current_url
+                        logging.info(f"[{reservation_number}] 오류 발생 시 현재 URL: {current_url}")
+                        
+                        # 브라우저 상태 초기화
+                        driver.get("about:blank")
+                        random_delay(1.0, 2.0)
+                        
+                        # 세션 유효성 확인
+                        if not is_session_valid(driver, user_name_from_env):
+                            logging.warning(f"[{reservation_number}] 오류 후 세션이 유효하지 않습니다. 재로그인...")
+                            do_login(driver)
+                            random_delay(5.0, 8.0)
+                    except Exception as e_recovery:
+                        logging.error(f"[{reservation_number}] 오류 후 세션 복구 실패: {e_recovery}")
+                    
+                    if attempt == max_retries_for_reservation:
+                        logging.error(f"[{reservation_number}] 예기치 않은 오류로 모든 시도 실패.")
+                    else:
+                        delay_seconds = config_data.get("delay_between_retries_seconds", 10)
+                        delay_max = config_data.get("delay_between_retries_seconds_max", 20)
+                        delay_actual = delay_seconds + (attempt * 5)  # 시도가 늘수록 대기 시간 증가
+                        if delay_actual > delay_max:
+                            delay_actual = delay_max
+                        
+                        logging.info(f"[{reservation_number}] 오류 후 재시도를 위해 {delay_actual}초 대기...")
+                        time.sleep(delay_actual)
+            
+            # --- 개별 예약 처리 루프 종료 ---
+            logging.info(f"--- {i+1}/{len(reservations_to_check)}번째 예약 확인 완료 ---")
+            
+            # 다음 예약 확인 전 지연 (config.yaml.txt 참고)
+            if i < len(reservations_to_check) - 1:  # 마지막 예약이 아니면
+                delay_sec = config_data.get("delay_between_checks_seconds", 30)  # 더 긴 대기 시간
+                logging.info(f"다음 예약 확인 전 {delay_sec}초 대기...")
+                time.sleep(delay_sec)
+        
+        # --- 모든 예약 처리 루프 종료 ---
+        logging.info("모든 예약에 대한 확인 작업을 성공적으로 완료했습니다.")
+
+    except LoginBlockedByWebsiteException as final_lbwe:
+        logging.critical(f"스크립트 실행 중 웹사이트에 의해 로그인이 차단된 것으로 판단됩니다: {final_lbwe}. 스크립트를 종료합니다.")
+        if driver: driver.save_screenshot(get_debug_filename("critical_FINAL_LOGIN_BLOCKED_SCRIPT_TERMINATION"))
+    except (ValueError, WebDriverException, TimeoutException) as critical_error:  # 주요 예외들 명시
+        logging.critical(f"스크립트 실행 중 심각한 오류 발생: {critical_error}", exc_info=True)
+        if driver: driver.save_screenshot(get_debug_filename("critical_FINAL_SCRIPT_ERROR"))
+    except KeyboardInterrupt:
+        logging.info("사용자에 의해 스크립트 실행이 중단되었습니다.")
+    except Exception as e:  # 그 외 예기치 않은 모든 예외
+        logging.error(f"스크립트 실행 중 예기치 않은 최상위 오류 발생: {e}", exc_info=True)
+        if driver: driver.save_screenshot(get_debug_filename("critical_UNEXPECTED_TOP_LEVEL_ERROR"))
+    finally:
+        if driver:
+            logging.info("웹 드라이버를 안전하게 종료합니다...")
+            try:
+                driver.quit()
+                logging.info("웹 드라이버 종료 완료.")
+            except Exception as e_quit:
+                logging.error(f"웹 드라이버 종료 중 오류 발생: {e_quit}")
+
+        # 임시 사용자 데이터 디렉토리 정리 (current_user_data_dir_for_cleanup 변수 사용)
+        if current_user_data_dir_for_cleanup and os.path.exists(current_user_data_dir_for_cleanup):
+            logging.info(f"임시 사용자 데이터 디렉토리 '{current_user_data_dir_for_cleanup}' 삭제 시도 (finally)...")
+            try:
+                shutil.rmtree(current_user_data_dir_for_cleanup)
+                logging.info(f"임시 사용자 데이터 디렉토리 '{current_user_data_dir_for_cleanup}' 삭제 완료 (finally).")
+            except PermissionError:
+                 logging.warning(f"임시 사용자 데이터 디렉토리 '{current_user_data_dir_for_cleanup}' 삭제 실패 (finally): 권한 문제.")
+            except OSError as e_rm_final:
+                logging.error(f"임시 사용자 데이터 디렉토리 '{current_user_data_dir_for_cleanup}' 삭제 실패 (finally): {e_rm_final}")
+        else:
+            # current_user_data_dir_for_cleanup이 None이거나 경로가 없을 경우, 백업 정리 로직 시도
+            logging.info(f"Finally: current_user_data_dir ('{current_user_data_dir_for_cleanup}')가 없거나 유효하지 않아 백업 정리를 시도합니다.")
+            cleaned_in_finally_backup = False
+            try:
+                for item in os.listdir(os.getcwd()):
+                    if item.startswith(USER_DATA_DIR_BASE) and os.path.isdir(os.path.join(os.getcwd(), item)):
+                        dir_to_remove = os.path.join(os.getcwd(), item)
+                        logging.info(f"임시 사용자 데이터 디렉토리 '{dir_to_remove}' 삭제 시도 (finally 백업)...")
+                        try: shutil.rmtree(dir_to_remove); logging.info(f"임시 사용자 데이터 디렉토리 '{dir_to_remove}' 삭제 완료 (finally 백업)."); cleaned_in_finally_backup = True
+                        except OSError as e_rm_backup: logging.error(f"임시 사용자 데이터 디렉토리 '{dir_to_remove}' 삭제 실패 (finally 백업): {e_rm_backup}")
+                if not cleaned_in_finally_backup: logging.info(f"finally 백업 정리에서 '{USER_DATA_DIR_BASE}' 시작 폴더를 찾지 못했거나 이미 정리되었습니다.")
+            except Exception as e_final_cleanup: logging.error(f"Finally 블록에서 임시 디렉토리 정리 중 예외 발생: {e_final_cleanup}")
+
+        # 포인트 변동이 있었거나, 마지막 확인 시간이 업데이트된 경우 config.yaml 파일 저장
+        if config_updated:
+            try:
+                with open("config.yaml", "w", encoding="utf-8") as f:
+                    yaml.dump(config_data, f, allow_unicode=True, sort_keys=False, indent=2)  # sort_keys=False로 순서 유지, indent로 가독성 향상
+                logging.info("'config.yaml' 파일에 변경된 포인트 정보 및 확인 시간이 업데이트되었습니다.")
+            except Exception as e_config_save:
+                logging.error(f"'config.yaml' 파일 저장 중 오류 발생: {e_config_save}")
+        else:
+            logging.info("'config.yaml' 파일에 업데이트할 변경 사항이 없습니다 (포인트 변동 없거나 모든 예약 처리 실패).")
+
+        end_time = time.time()
+        logging.info(f"스크립트 총 실행 시간: {end_time - start_time:.2f}초")
+        logging.info("============================================================")
+        logging.info(" Marriott 예약 포인트 변동 체커 스크립트 종료")
+        logging.info("============================================================")
+
+if __name__ == "__main__":
+    main()

@@ -130,19 +130,41 @@ def init_driver():
     
     playwright = sync_playwright().start()
     
-    # 브라우저 실행 (스텔스 모드)
-    browser = playwright.chromium.launch(
-        headless=False,
-        args=[
-            "--no-sandbox",
-            "--disable-dev-shm-usage",
-            "--disable-gpu",
-            "--window-size=1920,1080",
-            "--disable-blink-features=AutomationControlled",
-            "--disable-web-security",
-            "--disable-features=VizDisplayCompositor"
-        ]
-    )
+    # --- 수정된 부분 ---
+    # Playwright의 자체 브라우저 대신, 컴퓨터에 이미 설치된 Chrome을 사용하도록 변경
+    try:
+        logging.info("컴퓨터에 설치된 Chrome 브라우저를 사용합니다 (channel='chrome').")
+        browser = playwright.chromium.launch(
+            channel="chrome",  # 이 부분이 핵심입니다.
+            headless=False,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--window-size=1920,1080",
+                "--disable-blink-features=AutomationControlled",
+                "--disable-web-security",
+                "--disable-features=VizDisplayCompositor"
+            ]
+        )
+    except Exception as e:
+        logging.warning(f"Chrome (channel='chrome') 실행 실패: {e}")
+        logging.info("컴퓨터에 설치된 Edge 브라우저로 재시도합니다 (channel='msedge').")
+        # Chrome이 없거나 오류 발생 시 Edge로 재시도
+        browser = playwright.chromium.launch(
+            channel="msedge", # Edge를 사용하도록 설정
+            headless=False,
+            args=[
+                "--no-sandbox",
+                "--disable-dev-shm-usage",
+                "--disable-gpu",
+                "--window-size=1920,1080",
+                "--disable-blink-features=AutomationControlled",
+                "--disable-web-security",
+                "--disable-features=VizDisplayCompositor"
+            ]
+        )
+    # --- 수정 끝 ---
     
     # 최신 Chrome 헤더로 컨텍스트 생성
     context = browser.new_context(
@@ -1116,9 +1138,8 @@ def main():
                         send_telegram_alert(title, message)
                         logging.info(f"✅ 좌석 발견 알림 전송: {search_item['description']}")
                         
-                        # 발견된 검색은 비활성화하고 last_notified 업데이트
+                        # 발견된 검색은 비활성화
                         search_item['enabled'] = False
-                        search_item['last_notified'] = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
                         
                 except Exception as e:
                     logging.error(f"'{search_item['description']}' 확인 중 오류: {e}")
