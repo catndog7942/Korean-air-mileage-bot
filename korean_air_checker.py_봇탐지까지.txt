@@ -1,0 +1,696 @@
+# korean_air_checker.py (대한항공 마일리지 좌석 예약 가능 체커 - 섀도우 DOM 해결 버전)
+
+import os
+import time
+import yaml
+import logging
+import pickle
+import random
+import ssl
+import urllib3
+from datetime import datetime
+
+# Selenium 관련 라이브러리
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.action_chains import ActionChains
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException, NoSuchElementException, WebDriverException, ElementClickInterceptedException
+
+# 기타 유용한 라이브러리
+from webdriver_manager.chrome import ChromeDriverManager
+from dotenv import load_dotenv
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+
+# 텔레그램 알림 함수 임포트
+try:
+    from bot import send_telegram_alert
+except ImportError:
+    def send_telegram_alert(title, message):
+        logging.warning("bot.py를 찾을 수 없어 텔레그램 알림을 전송할 수 없습니다.")
+        print(f"\n--- 알림 내용 ---\n제목: {title}\n내용: {message}\n-----------------")
+
+# 1. 전역 설정
+load_dotenv()
+ssl._create_default_https_context = ssl._create_unverified_context
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+os.environ['WDM_SSL_VERIFY'] = '0'
+
+LOG_FILE_NAME = "korean_air_checker.log"
+COOKIE_FILE = "korean_air_cookies.pkl"
+CONFIG_FILE = "korean_air_config.yaml"
+BASE_URL = "https://www.koreanair.com"
+DEFAULT_TIMEOUT = 10
+RETRY_ATTEMPTS = 2
+
+# 2. 로깅 설정
+def setup_logging():
+    """스크립트의 로깅 시스템을 설정합니다."""
+    for handler in logging.root.handlers[:]:
+        logging.root.removeHandler(handler)
+    
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - [%(funcName)s:%(lineno)d] - %(message)s',
+        handlers=[
+            logging.FileHandler(LOG_FILE_NAME, encoding='utf-8', mode='a'),
+            logging.StreamHandler()
+        ]
+    )
+    logging.getLogger("selenium").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.getLogger("webdriver_manager").setLevel(logging.WARNING)
+
+# 3. 헬퍼 함수
+def random_delay(min_seconds=1.5, max_seconds=3.0):
+    """지정된 범위 내에서 랜덤한 시간 동안 실행을 지연시킵니다."""
+    time.sleep(random.uniform(min_seconds, max_seconds))
+
+def expand_shadow_element(driver, element):
+    """섀도우 DOM을 확장하여 내부 요소에 접근 가능하게 합니다."""
+    return driver.execute_script('return arguments[0].shadowRoot', element)
+
+def init_driver() -> webdriver.Chrome:
+    """웹 드라이버를 초기화합니다."""
+    logging.info("웹 드라이버 초기화를 시작합니다.")
+    options = webdriver.ChromeOptions()
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--window-size=1920,1080")
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option('useAutomationExtension', False)
+    
+    service = Service(ChromeDriverManager().install())
+    driver = webdriver.Chrome(service=service, options=options)
+    driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+    
+    driver.set_page_load_timeout(40)
+    return driver
+
+def human_like_typing(element, text, typing_delay_range=(0.05, 0.15)):
+    """사람처럼 자연스럽게 타이핑하는 함수"""
+    for char in text:
+        element.send_keys(char)
+        time.sleep(random.uniform(*typing_delay_range))
+
+def human_like_click(driver, element):
+    """사람처럼 자연스럽게 클릭하는 함수"""
+    try:
+        # 요소가 화면에 보이도록 스크롤
+        driver.execute_script("arguments[0].scrollIntoView({behavior: 'smooth', block: 'center'});", element)
+        random_delay(0.3, 0.7)
+        
+        # ActionChains를 사용한 자연스러운 클릭
+        ActionChains(driver).move_to_element(element).pause(random.uniform(0.1, 0.3)).click().perform()
+    except Exception as e:
+        logging.warning(f"ActionChains 클릭 실패, JavaScript 클릭 시도: {e}")
+        driver.execute_script("arguments[0].click();", element)
+
+def find_element_with_retry(driver, by, value, condition, timeout=10, max_retries=3):
+    """요소를 찾을 때까지 재시도하는 함수"""
+    for attempt in range(max_retries):
+        try:
+            wait = WebDriverWait(driver, timeout)
+            element = wait.until(condition((by, value)))
+            return element
+        except TimeoutException:
+            if attempt < max_retries - 1:
+                logging.debug(f"요소 찾기 재시도 {attempt + 1}/{max_retries}: {value}")
+                random_delay(1, 2)
+            else:
+                raise
+    return None
+
+# 4. 세션 및 팝업 처리
+def handle_cookie_popup(driver: webdriver.Chrome):
+    """섀도우 DOM을 고려하여 쿠키 동의 팝업을 처리합니다."""
+    logging.info("쿠키 동의 팝업 확인을 시작합니다.")
+    try:
+        wait = WebDriverWait(driver, 20) # 대기 시간을 넉넉하게 20초로 설정
+        
+        # 1. 섀도우 DOM의 호스트가 되는 메인 커스텀 태그를 찾습니다.
+        shadow_host_selector = "kc-global-cookie-banner"
+        shadow_host = wait.until(EC.presence_of_element_located((By.TAG_NAME, shadow_host_selector)))
+        logging.info(f"'{shadow_host_selector}' (섀도우 호스트)를 찾았습니다.")
+        
+        # 2. 섀도우 DOM 내부로 진입합니다.
+        shadow_root = expand_shadow_element(driver, shadow_host)
+        
+        # 3. 섀도우 DOM 내부에서 '동의' 버튼을 찾습니다.
+        agree_button_selector = "button.button.-rounded.-confirm"
+        agree_button = WebDriverWait(shadow_root, 5).until(EC.presence_of_element_located((By.CSS_SELECTOR, agree_button_selector)))
+        logging.info(f"'{agree_button_selector}' (동의 버튼)을 찾았습니다.")
+        
+        # 4. JavaScript로 버튼을 클릭합니다. (가장 안정적인 방법)
+        driver.execute_script("arguments[0].click();", agree_button)
+        
+        logging.info("✅ 쿠키 동의 버튼을 성공적으로 클릭했습니다.")
+        random_delay(2, 3) # 팝업이 사라질 시간을 줍니다.
+        return True
+
+    except TimeoutException:
+        logging.info("지정된 시간 내에 쿠키 팝업이 발견되지 않았습니다. 이미 처리되었을 수 있습니다.")
+        return True # 오류가 아니라, 팝업이 없는 상황일 수 있으므로 계속 진행
+    except Exception as e:
+        logging.error(f"❌ 쿠키 팝업 처리 중 심각한 오류 발생: {e}")
+        driver.save_screenshot(f"debug_cookie_error_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+        return False
+
+
+def save_cookies(driver: webdriver.Chrome):
+    """현재 세션의 쿠키를 저장합니다."""
+    try:
+        with open(COOKIE_FILE, 'wb') as f:
+            pickle.dump(driver.get_cookies(), f)
+        logging.info(f"로그인 세션 쿠키를 '{COOKIE_FILE}'에 저장했습니다.")
+    except Exception as e:
+        logging.error(f"쿠키 저장 실패: {e}")
+
+def load_cookies(driver: webdriver.Chrome) -> bool:
+    """저장된 쿠키를 로드하여 세션을 복원합니다."""
+    if not os.path.exists(COOKIE_FILE):
+        logging.info("저장된 쿠키 파일이 없습니다.")
+        return False
+    
+    try:
+        driver.get(f"{BASE_URL}/kr/ko")
+        handle_cookie_popup(driver) # 쿠키 로드 전에도 팝업이 뜰 수 있으므로 한번 처리
+        
+        with open(COOKIE_FILE, 'rb') as f:
+            cookies = pickle.load(f)
+        
+        for cookie in cookies:
+            try:
+                driver.add_cookie(cookie)
+            except Exception as e:
+                logging.debug(f"쿠키 추가 실패 (무시됨): {e}")
+        
+        driver.refresh()
+        random_delay(3, 4)
+        
+        if is_logged_in(driver):
+            logging.info("✅ 쿠키를 통해 세션 복원에 성공했습니다.")
+            return True
+        else:
+            logging.warning("쿠키 세션이 만료되었습니다.")
+            return False
+            
+    except Exception as e:
+        logging.error(f"쿠키 로드 중 오류: {e}")
+        return False
+
+def is_logged_in(driver: webdriver.Chrome) -> bool:
+    """로그인 상태 확인 함수 (URL 기반)"""
+    try:
+        current_url = driver.current_url
+        logging.debug(f"현재 URL 확인: {current_url}")
+        
+        # 로그인 페이지가 아니면 성공으로 간주
+        if "/login" not in current_url:
+            logging.info(f"로그인 성공 - URL 변경됨: {current_url}")
+            return True
+            
+        return False
+    except Exception as e:
+        logging.error(f"로그인 상태 확인 중 오류: {e}")
+        return False
+
+@retry(
+    stop=stop_after_attempt(RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=1, min=2, max=10),
+    retry=retry_if_exception_type(WebDriverException),
+    reraise=True
+)
+def do_korean_air_login(driver: webdriver.Chrome, user_id: str, password: str) -> bool:
+    """대한항공 로그인 함수 (고도화된 버전)"""
+    logging.info(f"대한항공 로그인을 시도합니다. (ID: {user_id})")
+    
+    try:
+        login_url = "https://www.koreanair.com/login?returnUrl=%2F"
+        driver.get(login_url)
+        wait = WebDriverWait(driver, DEFAULT_TIMEOUT)
+
+        handle_cookie_popup(driver)
+        
+        # 로그인 페이지가 완전히 로드될 때까지 대기 (더 관대한 선택자들)
+        try:
+            wait.until(EC.presence_of_element_located((By.ID, "main-booking-widget")))
+        except TimeoutException:
+            # main-booking-widget이 없으면 다른 방법으로 페이지 로드 확인
+            try:
+                wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "ke-text-input, form, .login")))
+                logging.info("대체 선택자로 페이지 로드 확인됨")
+            except TimeoutException:
+                logging.warning("페이지 로드 확인 실패했지만 계속 진행")
+        
+        random_delay(2, 3)
+        
+        # 정확한 선택자로 ID와 PW 입력창을 찾습니다.
+        logging.info("ID/PW 입력창을 최종 선택자로 기다립니다...")
+        id_selector = 'ke-text-input[formcontrolname="userId"] input'
+        pw_selector = 'ke-password-input[formcontrolname="password"] input'
+        
+        id_field = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, id_selector)))
+        pw_field = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, pw_selector)))
+
+        # ID 필드에 사람처럼 자연스럽게 입력
+        try:
+            ActionChains(driver).move_to_element(id_field).click().perform()
+            random_delay(0.4, 0.8)
+            id_field.clear()
+            random_delay(0.6, 1.1)
+            human_like_typing(id_field, user_id)
+            logging.info(f"ID 입력 완료: {user_id}")
+        except Exception as e_id_action:
+            logging.error(f"ID 입력 필드 처리 중 오류: {e_id_action}", exc_info=True)
+            driver.save_screenshot(f"debug_id_input_error_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+            raise
+
+        random_delay(0.8, 1.5)  # ID 입력 후 지연
+
+        # 비밀번호 필드에 사람처럼 자연스럽게 입력
+        try:
+            ActionChains(driver).move_to_element(pw_field).click().perform()
+            random_delay(0.3, 0.7)
+            pw_field.clear()
+            random_delay(0.5, 1.0)
+            human_like_typing(pw_field, password)
+            logging.info("비밀번호 입력 완료.")
+        except Exception as e_pw_action:
+            logging.error(f"비밀번호 입력 필드 처리 중 오류: {e_pw_action}", exc_info=True)
+            driver.save_screenshot(f"debug_pw_input_error_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+            raise
+
+        random_delay(1.5, 3.0)  # 비밀번호 입력 후, 로그인 버튼 클릭 전 충분한 지연
+
+        # 로그인 버튼을 자연스럽게 클릭 (실제 HTML 구조에 맞는 선택자)
+        login_button_selectors = [
+            {"by": By.CSS_SELECTOR, "value": "button.login__submit-act", "desc": "메인 로그인 버튼 클래스"},
+            {"by": By.CSS_SELECTOR, "value": "button[data-click-name='Log-in']", "desc": "data 속성 로그인 버튼"},
+            {"by": By.CSS_SELECTOR, "value": "button[type='submit']", "desc": "Submit 타입 버튼"},
+            {"by": By.XPATH, "value": "//button[contains(text(), '로그인')]", "desc": "로그인 텍스트 버튼"},
+            {"by": By.ID, "value": "btn-login", "desc": "ID 기반 로그인 버튼 (백업)"}
+        ]
+
+        login_clicked = False
+        for sel_info in login_button_selectors:
+            try:
+                logging.debug(f"로그인 버튼 찾기 시도: {sel_info['desc']}")
+                login_button = wait.until(EC.element_to_be_clickable((sel_info["by"], sel_info["value"])))
+                logging.info(f"로그인 버튼 찾음 ({sel_info['desc']}). 클릭 시도.")
+                human_like_click(driver, login_button)
+                login_clicked = True
+                break
+            except TimeoutException:
+                logging.debug(f"로그인 버튼 ({sel_info['desc']}) 시간 내 찾을 수 없음.")
+                continue
+            except Exception as e_click_login:
+                logging.warning(f"로그인 버튼 ({sel_info['desc']}) 클릭 중 오류: {e_click_login}. JavaScript 클릭 시도.")
+                try:
+                    driver.execute_script("arguments[0].scrollIntoView(true);", login_button)
+                    random_delay(0.3, 0.6)
+                    driver.execute_script("arguments[0].click();", login_button)
+                    logging.info(f"JavaScript로 로그인 버튼 ({sel_info['desc']}) 클릭 성공.")
+                    login_clicked = True
+                    break
+                except Exception as e_js_click:
+                    logging.error(f"JavaScript로 로그인 버튼 ({sel_info['desc']}) 클릭 실패: {e_js_click}")
+                    continue
+
+        if not login_clicked:
+            logging.error("모든 방법으로 로그인 버튼을 클릭하지 못했습니다.")
+            driver.save_screenshot(f"debug_login_btn_error_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+            raise TimeoutException("로그인 버튼 클릭 최종 실패")
+
+        logging.info("로그인 정보 제출 완료. 로그인 결과를 기다립니다...")
+        random_delay(4.0, 7.0)  # 로그인 결과 대기 시간
+
+        # 로그인 성공 확인을 더 정확하게 체크
+        login_check_attempts = 0
+        max_login_check_attempts = 5
+        
+        while login_check_attempts < max_login_check_attempts:
+            if is_logged_in(driver):
+                logging.info("✅ 로그인에 성공했습니다.")
+                save_cookies(driver)
+                return True
+            
+            login_check_attempts += 1
+            logging.info(f"로그인 확인 시도 {login_check_attempts}/{max_login_check_attempts}")
+            random_delay(2, 3)
+        
+        # 로그인 실패 시 현재 페이지 상태 확인
+        current_url = driver.current_url
+        logging.error(f"로그인 실패. 현재 URL: {current_url}")
+        driver.save_screenshot(f"debug_login_failed_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+        return False
+
+    except Exception as e:
+        logging.error(f"로그인 과정 중 오류 발생: {e}", exc_info=True)
+        driver.save_screenshot(f"debug_login_error_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+        raise
+
+@retry(
+    stop=stop_after_attempt(RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=1, min=2, max=10),
+    retry=retry_if_exception_type(WebDriverException),
+    reraise=True
+)
+def check_seat_availability(driver: webdriver.Chrome, search_info: dict) -> bool:
+    """설정된 정보에 따라 마일리지 좌석을 검색하고 결과를 반환합니다."""
+    desc = search_info['description']
+    origin = search_info['origin']
+    dest = search_info['destination']
+    dep_date_str = search_info['departure_date']
+    cabin = search_info['cabin_class']
+    trip_type = search_info.get('trip_type', 'OW')  # 편도를 기본값으로 설정
+    
+    logging.info(f"--- '{desc}' 검색 시작 ---")
+    logging.info(f"여행 타입: {'왕복' if trip_type == 'RT' else '편도'}")
+    
+    try:
+        driver.get(f"{BASE_URL}/kr/ko")
+        wait = WebDriverWait(driver, DEFAULT_TIMEOUT)
+        
+        # 빠른 예매 위젯이 로드될 때까지 대기
+        wait.until(EC.visibility_of_element_located((By.ID, "main-booking-widget")))
+        random_delay(2, 3)
+        
+        # 마일리지 예매 탭 선택
+        mileage_tab = wait.until(EC.element_to_be_clickable((By.ID, "tabBonusTrip")))
+        human_like_click(driver, mileage_tab)
+        random_delay(2, 3)
+        
+        # 여행 타입 선택 (기본값이 왕복이므로 편도일 경우에만 클릭)
+        if trip_type == 'OW':
+            logging.info("편도 여행 타입으로 변경")
+            try:
+                # 편도 라디오 버튼 선택
+                ow_selectors = [
+                    "input[name='tripType'][value='OW']",
+                    "input[value='OW'][data-click-name*='One way']", 
+                    "//input[@name='tripType' and @value='OW']",
+                    "//label[contains(text(), '편도')]/preceding-sibling::input",
+                    "//label[contains(text(), '편도')]"
+                ]
+                
+                ow_selected = False
+                for selector in ow_selectors:
+                    try:
+                        if selector.startswith("//"):
+                            element = wait.until(EC.element_to_be_clickable((By.XPATH, selector)))
+                        else:
+                            element = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, selector)))
+                        
+                        # 라디오 버튼이나 레이블 클릭
+                        if element.tag_name.lower() == 'input':
+                            driver.execute_script("arguments[0].click();", element)
+                        else:
+                            human_like_click(driver, element)
+                            
+                        logging.info("편도 여행 타입 선택됨")
+                        ow_selected = True
+                        break
+                    except (TimeoutException, NoSuchElementException):
+                        continue
+                
+                if not ow_selected:
+                    logging.warning("편도 선택 실패, 기본값(왕복)으로 진행")
+                    
+                random_delay(1, 2)  # 여행 타입 선택 후 잠시 대기
+                
+            except Exception as e:
+                logging.warning(f"편도 여행 타입 선택 중 오류: {e}")
+        else:
+            logging.info("왕복 여행 (기본값 유지)")
+        
+        # 출발지 선택
+        logging.info(f"출발지 선택: {origin}")
+        departure_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "button.quickbookings__location.-from")))
+        human_like_click(driver, departure_btn)
+        random_delay(1, 2)
+
+        # 공항 검색 입력창에 출발지 입력
+        airport_input = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "input.auto-search__text")))
+        airport_input.clear()
+        human_like_typing(airport_input, origin)
+        random_delay(2, 3)
+ 
+        # 검색 결과가 나타날 때까지 대기 후 첫 번째 결과 선택
+        search_results = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "#combobox-list li:first-child")))
+        human_like_click(driver, search_results)
+        random_delay(1, 2)
+
+        # 도착지 선택
+        logging.info(f"도착지 선택: {dest}")
+        destination_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "button.quickbookings__location.-to")))
+        human_like_click(driver, destination_btn)
+        random_delay(1, 2)
+ 
+        # 도착지 입력
+        airport_input = wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, "input.auto-search__text")))
+        airport_input.clear()
+        human_like_typing(airport_input, dest)
+        random_delay(2, 3)
+ 
+        # 검색 결과 선택
+        search_results = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "#combobox-list li:first-child")))
+        human_like_click(driver, search_results)
+        random_delay(1, 2)
+         
+        # 날짜 선택
+        logging.info(f"날짜 선택: {dep_date_str}")
+        date_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "button.quickbookings__datepicker")))
+        human_like_click(driver, date_btn)
+        random_delay(3, 4)
+        
+        # 달력 팝업이 완전히 로드될 때까지 대기
+        wait.until(EC.visibility_of_element_located((By.CSS_SELECTOR, ".datepicker__contents, .dialog__contents")))
+        random_delay(2, 3)
+        
+        # 출발 날짜 파싱
+        from datetime import datetime
+        target_date = datetime.strptime(dep_date_str, '%Y-%m-%d')
+        target_year = target_date.year
+        target_month = target_date.month
+        target_day = target_date.day
+        
+        # 현재 표시된 월 확인 및 목표 월까지 이동
+        month_found = False
+        max_navigation_attempts = 12  # 최대 12개월 탐색
+        
+        for attempt in range(max_navigation_attempts):
+            try:
+                # 목표 월이 현재 화면에 있는지 확인
+                month_element = driver.find_element(By.ID, f"month{target_year}{target_month:02d}")
+                if month_element.is_displayed():
+                    month_found = True
+                    logging.info(f"목표 월 찾음: {target_year}년 {target_month}월")
+                    break
+            except NoSuchElementException:
+                pass
+            
+            # 목표 월을 찾지 못했으면 다음 달로 이동
+            try:
+                next_btn = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "button.datepicker__next")))
+                human_like_click(driver, next_btn)
+                logging.info(f"다음 달로 이동 중... (시도 {attempt + 1}/{max_navigation_attempts})")
+                random_delay(2, 3)
+            except (TimeoutException, NoSuchElementException):
+                logging.warning("다음 달 버튼을 찾을 수 없음")
+                break
+        
+        if month_found:
+            # 해당 월에서 날짜 클릭
+            try:
+                # 여러 날짜 셀렉터 시도
+                date_selectors = [
+                    f"//div[@id='month{target_year}{target_month:02d}']//td[contains(@class, 'datepicker__td') and contains(@class, '-available') and not(contains(@class, '-unavailable'))]//span[text()='{target_day}']/..",
+                    f"//div[@id='month{target_year}{target_month:02d}']//td[@role='button' and contains(@class, '-available')]//span[text()='{target_day}']/..",
+                    f"//div[@id='month{target_year}{target_month:02d}']//span[text()='{target_day}']/parent::td[contains(@class, '-available')]",
+                    f"#month{target_year}{target_month:02d} td.-available span:contains('{target_day}')"
+                ]
+                
+                date_clicked = False
+                for selector in date_selectors:
+                    try:
+                        if selector.startswith("//"):
+                            date_cell = wait.until(EC.element_to_be_clickable((By.XPATH, selector)))
+                        else:
+                            date_cell = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, selector)))
+                        
+                        human_like_click(driver, date_cell)
+                        logging.info(f"출발 날짜 선택됨: {target_year}-{target_month:02d}-{target_day:02d}")
+                        date_clicked = True
+                        break
+                    except (TimeoutException, NoSuchElementException):
+                        continue
+                
+                if not date_clicked:
+                    logging.warning(f"날짜 {target_day}일 클릭 실패")
+                    
+                random_delay(2, 3)
+                
+                # 왕복일 경우 복귀 날짜도 선택
+                if trip_type == 'RT':
+                    return_date = search_info.get('return_date')
+                    if return_date:
+                        return_target_date = datetime.strptime(return_date, '%Y-%m-%d')
+                        return_year = return_target_date.year
+                        return_month = return_target_date.month
+                        return_day = return_target_date.day
+                        
+                        # 복귀 날짜 클릭
+                        return_selectors = [
+                            f"//div[@id='month{return_year}{return_month:02d}']//td[contains(@class, 'datepicker__td') and contains(@class, '-available')]//span[text()='{return_day}']/..",
+                            f"//div[@id='month{return_year}{return_month:02d}']//td[@role='button' and contains(@class, '-available')]//span[text()='{return_day}']/.."
+                        ]
+                        
+                        for selector in return_selectors:
+                            try:
+                                return_date_cell = wait.until(EC.element_to_be_clickable((By.XPATH, selector)))
+                                human_like_click(driver, return_date_cell)
+                                logging.info(f"복귀 날짜 선택됨: {return_year}-{return_month:02d}-{return_day:02d}")
+                                break
+                            except (TimeoutException, NoSuchElementException):
+                                continue
+                        
+                        random_delay(2, 3)
+                
+            except Exception as e:
+                logging.warning(f"날짜 선택 실패: {e}")
+        else:
+            logging.error(f"목표 월을 찾을 수 없음: {target_year}년 {target_month}월")
+        
+        # 달력은 날짜 선택 후 자동으로 닫힘
+        random_delay(2, 3)
+        
+        # 검색 버튼 클릭
+        logging.info("항공편 검색 시작")
+        search_btn = wait.until(EC.element_to_be_clickable((By.ID, "quickbookingOnSearch")))
+        human_like_click(driver, search_btn)
+        
+        logging.info("검색 결과를 기다립니다...")
+        # 결과 페이지 로딩 대기 (선택자는 실제 결과 페이지 확인 후 수정 필요)
+        wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".search-result, .flight-list, .booking-result")))
+        random_delay(3, 5)
+        
+        # 좌석 확인 (실제 결과 페이지 구조 확인 후 수정 필요)
+        available_seats = driver.find_elements(By.CSS_SELECTOR, f"button:not([disabled])[class*='{cabin}'], .available[class*='{cabin}']")
+        if available_seats:
+            logging.info(f"✅ 좌석 발견! [{desc}]")
+            return True
+        else:
+            logging.info(f"❌ 좌석 없음. [{desc}]")
+            return False
+            
+    except Exception as e:
+        logging.error(f"'{desc}' 검색 중 오류 발생: {e}", exc_info=True)
+        driver.save_screenshot(f"debug_search_error_{desc.replace('/', '_')}.png")
+        raise
+
+def main():
+    setup_logging()
+    logging.info("="*55)
+    logging.info("  대한항공 마일리지 좌석 확인 스크립트 시작")
+    logging.info("="*55)
+    
+    try:
+        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+            config = yaml.safe_load(f)
+        global_settings = config.get('global_settings', {})
+        searches = config.get('searches', [])
+    except Exception as e:
+        logging.critical(f"설정 파일({CONFIG_FILE}) 로드 실패: {e}")
+        return
+
+    USER_ID = os.getenv("KOREAN_AIR_ID")
+    USER_PASSWORD = os.getenv("KOREAN_AIR_PASSWORD")
+    if not USER_ID or not USER_PASSWORD:
+        logging.critical(".env 파일에 KOREAN_AIR_ID와 KOREAN_AIR_PASSWORD를 설정해주세요.")
+        return
+
+    driver = None
+    try:
+        driver = init_driver()
+        
+        login_success = load_cookies(driver)
+        if not login_success:
+            login_success = do_korean_air_login(driver, USER_ID, USER_PASSWORD)
+
+        if not login_success:
+            logging.critical("로그인에 최종 실패하여 스크립트를 종료합니다.")
+            return
+
+        while True:
+            # ... (이하 검색 루프는 기존과 동일) ...
+            active_searches = [s for s in searches if s.get('enabled', True)]
+            if not active_searches:
+                logging.info("모든 검색 항목이 비활성화되어 종료합니다.")
+                break
+            
+            for search_item in active_searches:
+                try:
+                    if check_seat_availability(driver, search_item):
+                        # ... (알림 로직) ...
+                        search_item['enabled'] = False
+                except Exception as e:
+                    logging.error(f"'{search_item['description']}' 확인 중 오류: {e}")
+
+            with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+                yaml.dump(config, f, allow_unicode=True, sort_keys=False, indent=2)
+            
+            interval = global_settings.get('run_interval_minutes', 60)
+            logging.info(f"다음 검색까지 {interval}분 대기합니다.")
+            time.sleep(interval * 60)
+
+    except KeyboardInterrupt:
+        logging.info("스크립트가 사용자에 의해 중단되었습니다.")
+    except Exception as e:
+        logging.critical(f"메인 로직 실행 중 심각한 오류 발생: {e}", exc_info=True)
+    finally:
+        if driver:
+            driver.quit()
+        logging.info("="*55)
+        logging.info("  스크립트 종료")
+        logging.info("="*55)
+
+def create_sample_config():
+    """샘플 설정 파일을 생성합니다."""
+    sample_config = {
+        'global_settings': {
+            'delay_between_searches_seconds': [15, 30],
+            'run_interval_minutes': 60
+        },
+        'searches': [
+            {
+                'enabled': True,
+                'description': "뉴욕-인천 프레스티지 (2025.10.13)",
+                'origin': "JFK",
+                'destination': "ICN",
+                'departure_date': "2025-10-13",
+                'cabin_class': "prestige",
+            }
+        ]
+    }
+    
+    try:
+        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+            yaml.dump(sample_config, f, allow_unicode=True, sort_keys=False, indent=2)
+        logging.info(f"샘플 설정 파일 '{CONFIG_FILE}'을 생성했습니다.")
+        print(f"\n✅ 샘플 설정 파일이 '{CONFIG_FILE}'에 생성되었습니다.")
+        print("파일을 열어서 원하는 항공편 정보로 수정한 후 다시 실행해주세요.\n")
+    except Exception as e:
+        logging.error(f"샘플 설정 파일 생성 실패: {e}")
+
+if __name__ == "__main__":
+    if not os.path.exists(CONFIG_FILE):
+        setup_logging()
+        create_sample_config()
+    else:
+        main()

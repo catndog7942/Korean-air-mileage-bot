@@ -1,0 +1,397 @@
+# korean_air_checker.py (대한항공 마일리지 좌석 예약 가능 체커 - 섀도우 DOM 해결 버전)
+
+import os
+import time
+import yaml
+import logging
+import pickle
+import random
+import ssl
+import urllib3
+from datetime import datetime
+
+# Selenium 관련 라이브러리
+from selenium import webdriver
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from selenium.common.exceptions import TimeoutException, NoSuchElementException, WebDriverException, ElementClickInterceptedException
+
+# 기타 유용한 라이브러리
+from webdriver_manager.chrome import ChromeDriverManager
+from dotenv import load_dotenv
+from tenacity import retry, stop_after_attempt, wait_exponential, retry_if_exception_type
+
+# 텔레그램 알림 함수 임포트
+try:
+    from bot import send_telegram_alert
+except ImportError:
+    def send_telegram_alert(title, message):
+        logging.warning("bot.py를 찾을 수 없어 텔레그램 알림을 전송할 수 없습니다.")
+        print(f"\n--- 알림 내용 ---\n제목: {title}\n내용: {message}\n-----------------")
+
+# 1. 전역 설정
+load_dotenv()
+ssl._create_default_https_context = ssl._create_unverified_context
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+os.environ['WDM_SSL_VERIFY'] = '0'
+
+LOG_FILE_NAME = "korean_air_checker.log"
+COOKIE_FILE = "korean_air_cookies.pkl"
+CONFIG_FILE = "korean_air_config.yaml"
+BASE_URL = "https://www.koreanair.com"
+DEFAULT_TIMEOUT = 25
+RETRY_ATTEMPTS = 2
+
+# 2. 로깅 설정
+def setup_logging():
+    """스크립트의 로깅 시스템을 설정합니다."""
+    for handler in logging.root.handlers[:]:
+        logging.root.removeHandler(handler)
+    
+    logging.basicConfig(
+        level=logging.INFO,
+        format='%(asctime)s - %(levelname)s - [%(funcName)s:%(lineno)d] - %(message)s',
+        handlers=[
+            logging.FileHandler(LOG_FILE_NAME, encoding='utf-8', mode='a'),
+            logging.StreamHandler()
+        ]
+    )
+    logging.getLogger("selenium").setLevel(logging.WARNING)
+    logging.getLogger("urllib3").setLevel(logging.WARNING)
+    logging.getLogger("webdriver_manager").setLevel(logging.WARNING)
+
+# 3. 헬퍼 함수
+def random_delay(min_seconds=1.5, max_seconds=3.0):
+    """지정된 범위 내에서 랜덤한 시간 동안 실행을 지연시킵니다."""
+    time.sleep(random.uniform(min_seconds, max_seconds))
+
+def expand_shadow_element(driver, element):
+    """섀도우 DOM을 확장하여 내부 요소에 접근 가능하게 합니다."""
+    return driver.execute_script('return arguments[0].shadowRoot', element)
+
+def init_driver() -> webdriver.Chrome:
+    """웹 드라이버를 초기화합니다."""
+    logging.info("웹 드라이버 초기화를 시작합니다.")
+    options = webdriver.ChromeOptions()
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--window-size=1920,1080")
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument("--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.add_experimental_option('useAutomationExtension', False)
+    
+    service = Service(ChromeDriverManager().install())
+    driver = webdriver.Chrome(service=service, options=options)
+    driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+    
+    driver.set_page_load_timeout(40)
+    return driver
+
+# 4. 세션 및 팝업 처리
+def handle_cookie_popup(driver: webdriver.Chrome):
+    """섀도우 DOM을 고려하여 쿠키 동의 팝업을 처리합니다."""
+    logging.info("쿠키 동의 팝업 확인을 시작합니다.")
+    try:
+        wait = WebDriverWait(driver, 20) # 대기 시간을 넉넉하게 20초로 설정
+        
+        # 1. 섀도우 DOM의 호스트가 되는 메인 커스텀 태그를 찾습니다.
+        shadow_host_selector = "kc-global-cookie-banner"
+        shadow_host = wait.until(EC.presence_of_element_located((By.TAG_NAME, shadow_host_selector)))
+        logging.info(f"'{shadow_host_selector}' (섀도우 호스트)를 찾았습니다.")
+        
+        # 2. 섀도우 DOM 내부로 진입합니다.
+        shadow_root = expand_shadow_element(driver, shadow_host)
+        
+        # 3. 섀도우 DOM 내부에서 '동의' 버튼을 찾습니다.
+        agree_button_selector = "button.button.-rounded.-confirm"
+        agree_button = shadow_root.find_element(By.CSS_SELECTOR, agree_button_selector)
+        logging.info(f"'{agree_button_selector}' (동의 버튼)을 찾았습니다.")
+        
+        # 4. JavaScript로 버튼을 클릭합니다. (가장 안정적인 방법)
+        driver.execute_script("arguments[0].click();", agree_button)
+        
+        logging.info("✅ 쿠키 동의 버튼을 성공적으로 클릭했습니다.")
+        random_delay(2, 3) # 팝업이 사라질 시간을 줍니다.
+        return True
+
+    except TimeoutException:
+        logging.info("지정된 시간 내에 쿠키 팝업이 발견되지 않았습니다. 이미 처리되었을 수 있습니다.")
+        return True # 오류가 아니라, 팝업이 없는 상황일 수 있으므로 계속 진행
+    except Exception as e:
+        logging.error(f"❌ 쿠키 팝업 처리 중 심각한 오류 발생: {e}")
+        driver.save_screenshot(f"debug_cookie_error_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+        return False
+
+# 나머지 코드는 이전과 거의 동일합니다.
+# (이하 생략)
+# ... 기존의 is_logged_in, save_cookies, load_cookies, do_korean_air_login, check_seat_availability, main, create_sample_config 함수들 ...
+
+def is_logged_in(driver: webdriver.Chrome) -> bool:
+    """로그인 상태 확인 함수"""
+    try:
+        logout_elements = driver.find_elements(By.XPATH, "//a[contains(text(), '로그아웃')] | //button[contains(text(), '로그아웃')]")
+        if any(elem.is_displayed() for elem in logout_elements):
+            return True
+        mypage_elements = driver.find_elements(By.XPATH, "//a[contains(text(), '마이페이지')]")
+        if any(elem.is_displayed() for elem in mypage_elements):
+            return True
+        return False
+    except NoSuchElementException:
+        return False
+    except Exception as e:
+        logging.error(f"로그인 상태 확인 중 오류: {e}")
+        return False
+
+def save_cookies(driver: webdriver.Chrome):
+    """현재 세션의 쿠키를 저장합니다."""
+    try:
+        with open(COOKIE_FILE, 'wb') as f:
+            pickle.dump(driver.get_cookies(), f)
+        logging.info(f"로그인 세션 쿠키를 '{COOKIE_FILE}'에 저장했습니다.")
+    except Exception as e:
+        logging.error(f"쿠키 저장 실패: {e}")
+
+def load_cookies(driver: webdriver.Chrome) -> bool:
+    """저장된 쿠키를 로드하여 세션을 복원합니다."""
+    if not os.path.exists(COOKIE_FILE):
+        logging.info("저장된 쿠키 파일이 없습니다.")
+        return False
+    
+    try:
+        driver.get(f"{BASE_URL}/kr/ko")
+        handle_cookie_popup(driver) # 쿠키 로드 전에도 팝업이 뜰 수 있으므로 한번 처리
+        
+        with open(COOKIE_FILE, 'rb') as f:
+            cookies = pickle.load(f)
+        
+        for cookie in cookies:
+            try:
+                driver.add_cookie(cookie)
+            except Exception as e:
+                logging.debug(f"쿠키 추가 실패 (무시됨): {e}")
+        
+        driver.refresh()
+        random_delay(3, 4)
+        
+        if is_logged_in(driver):
+            logging.info("✅ 쿠키를 통해 세션 복원에 성공했습니다.")
+            return True
+        else:
+            logging.warning("쿠키 세션이 만료되었습니다.")
+            return False
+            
+    except Exception as e:
+        logging.error(f"쿠키 로드 중 오류: {e}")
+        return False
+
+
+@retry(
+    stop=stop_after_attempt(RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=1, min=2, max=10),
+    retry=retry_if_exception_type(WebDriverException),
+    reraise=True
+)
+def do_korean_air_login(driver: webdriver.Chrome, user_id: str, password: str) -> bool:
+    """대한항공 로그인 함수"""
+    logging.info("대한항공 로그인을 시도합니다.")
+    
+    try:
+        main_url = f"{BASE_URL}/kr/ko"
+        driver.get(main_url)
+        wait = WebDriverWait(driver, DEFAULT_TIMEOUT)
+
+        handle_cookie_popup(driver)
+        
+        # 로그인 버튼 클릭 (섀도우 DOM 가능성 고려)
+        try:
+            shadow_host = wait.until(EC.presence_of_element_located((By.TAG_NAME, "kc-global-header")))
+            shadow_root = expand_shadow_element(driver, shadow_host)
+            login_button = shadow_root.find_element(By.CSS_SELECTOR, "li[data-toggle='login'] button")
+            driver.execute_script("arguments[0].click()", login_button)
+            logging.info("섀도우 DOM을 통해 로그인 버튼을 클릭했습니다.")
+        except Exception:
+            logging.warning("섀도우 DOM 로그인 버튼을 찾지 못했습니다. 일반 방식으로 시도합니다.")
+            login_button = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "li[data-toggle='login']")))
+            login_button.click()
+            
+        wait.until(EC.visibility_of_element_located((By.ID, "userID"))).send_keys(user_id)
+        driver.find_element(By.ID, "userPW").send_keys(password)
+        driver.find_element(By.ID, "btn-login").click()
+
+        WebDriverWait(driver, 15).until(lambda d: is_logged_in(d))
+        logging.info("✅ 로그인에 성공했습니다.")
+        save_cookies(driver)
+        return True
+
+    except Exception as e:
+        logging.error(f"로그인 과정 중 오류 발생: {e}", exc_info=True)
+        driver.save_screenshot(f"debug_login_error_{datetime.now().strftime('%Y%m%d_%H%M%S')}.png")
+        raise
+
+@retry(
+    stop=stop_after_attempt(RETRY_ATTEMPTS),
+    wait=wait_exponential(multiplier=1, min=2, max=10),
+    retry=retry_if_exception_type(WebDriverException),
+    reraise=True
+)
+def check_seat_availability(driver: webdriver.Chrome, search_info: dict) -> bool:
+    """설정된 정보에 따라 마일리지 좌석을 검색하고 결과를 반환합니다."""
+    desc = search_info['description']
+    origin = search_info['origin']
+    dest = search_info['destination']
+    dep_date_str = search_info['departure_date']
+    cabin = search_info['cabin_class']
+    
+    logging.info(f"--- '{desc}' 검색 시작 ---")
+    
+    try:
+        driver.get(f"{BASE_URL}/kr/ko")
+        wait = WebDriverWait(driver, DEFAULT_TIMEOUT)
+        
+        # 빠른 예매 위젯이 로드될 때까지 대기
+        wait.until(EC.visibility_of_element_located((By.ID, "main-booking-widget")))
+        
+        # 마일리지 예매 탭 선택
+        mileage_tab = wait.until(EC.element_to_be_clickable((By.ID, "tabBonusTrip")))
+        driver.execute_script("arguments[0].click();", mileage_tab)
+        random_delay(1,2)
+
+        # 출발지/도착지 선택
+        driver.find_element(By.ID, "departureBtnba5cbe421f5e8480548cdbe3f9bfa364").click()
+        wait.until(EC.visibility_of_element_located((By.ID, "search-airport"))).send_keys(origin)
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#recommended--list a"))).click()
+
+        driver.find_element(By.ID, "destinationBtnba5cbe421f5e8480548cdbe3f9bfa364").click()
+        wait.until(EC.visibility_of_element_located((By.ID, "search-airport"))).send_keys(dest)
+        wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, "#recommended--list a"))).click()
+        
+        # 날짜 선택
+        wait.until(EC.element_to_be_clickable((By.ID, f"date{driver.session_id}"))).click()
+        # 이 부분은 실제 달력 상호작용 로직으로 대체해야 합니다.
+        # 예시: 특정 날짜를 클릭하는 코드
+        
+        # 검색 버튼 클릭
+        driver.find_element(By.ID, "quickbookingOnSearch").click()
+        
+        logging.info("검색 결과를 기다립니다...")
+        # 결과 페이지의 특정 요소가 나타날 때까지 대기
+        wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, ".flight-list--award")))
+        
+        # 좌석 확인
+        available_seats = driver.find_elements(By.XPATH, f"//div[contains(@class, 'flight-select-list__item--{cabin}')]//button[not(@disabled)]")
+        if available_seats:
+            logging.info(f"✅ 좌석 발견! [{desc}]")
+            return True
+        else:
+            logging.info(f"❌ 좌석 없음. [{desc}]")
+            return False
+
+    except Exception as e:
+        logging.error(f"'{desc}' 검색 중 오류 발생: {e}", exc_info=True)
+        driver.save_screenshot(f"debug_search_error_{desc}.png")
+        raise
+
+def main():
+    setup_logging()
+    logging.info("="*55)
+    logging.info("  대한항공 마일리지 좌석 확인 스크립트 시작")
+    logging.info("="*55)
+    
+    try:
+        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
+            config = yaml.safe_load(f)
+        global_settings = config.get('global_settings', {})
+        searches = config.get('searches', [])
+    except Exception as e:
+        logging.critical(f"설정 파일({CONFIG_FILE}) 로드 실패: {e}")
+        return
+
+    USER_ID = os.getenv("KOREAN_AIR_ID")
+    USER_PASSWORD = os.getenv("KOREAN_AIR_PASSWORD")
+    if not USER_ID or not USER_PASSWORD:
+        logging.critical(".env 파일에 KOREAN_AIR_ID와 KOREAN_AIR_PASSWORD를 설정해주세요.")
+        return
+
+    driver = None
+    try:
+        driver = init_driver()
+        
+        login_success = load_cookies(driver)
+        if not login_success:
+            login_success = do_korean_air_login(driver, USER_ID, USER_PASSWORD)
+
+        if not login_success:
+            logging.critical("로그인에 최종 실패하여 스크립트를 종료합니다.")
+            return
+
+        while True:
+            # ... (이하 검색 루프는 기존과 동일) ...
+            active_searches = [s for s in searches if s.get('enabled', True)]
+            if not active_searches:
+                logging.info("모든 검색 항목이 비활성화되어 종료합니다.")
+                break
+            
+            for search_item in active_searches:
+                try:
+                    if check_seat_availability(driver, search_item):
+                        # ... (알림 로직) ...
+                        search_item['enabled'] = False
+                except Exception as e:
+                    logging.error(f"'{search_item['description']}' 확인 중 오류: {e}")
+
+            with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+                yaml.dump(config, f, allow_unicode=True, sort_keys=False, indent=2)
+            
+            interval = global_settings.get('run_interval_minutes', 60)
+            logging.info(f"다음 검색까지 {interval}분 대기합니다.")
+            time.sleep(interval * 60)
+
+    except KeyboardInterrupt:
+        logging.info("스크립트가 사용자에 의해 중단되었습니다.")
+    except Exception as e:
+        logging.critical(f"메인 로직 실행 중 심각한 오류 발생: {e}", exc_info=True)
+    finally:
+        if driver:
+            driver.quit()
+        logging.info("="*55)
+        logging.info("  스크립트 종료")
+        logging.info("="*55)
+
+def create_sample_config():
+    """샘플 설정 파일을 생성합니다."""
+    sample_config = {
+        'global_settings': {
+            'delay_between_searches_seconds': [15, 30],
+            'run_interval_minutes': 60
+        },
+        'searches': [
+            {
+                'enabled': True,
+                'description': "뉴욕-인천 프레스티지 (2025.10.13)",
+                'origin': "JFK",
+                'destination': "ICN",
+                'departure_date': "2025-10-13",
+                'cabin_class': "prestige",
+            }
+        ]
+    }
+    
+    try:
+        with open(CONFIG_FILE, 'w', encoding='utf-8') as f:
+            yaml.dump(sample_config, f, allow_unicode=True, sort_keys=False, indent=2)
+        logging.info(f"샘플 설정 파일 '{CONFIG_FILE}'을 생성했습니다.")
+        print(f"\n✅ 샘플 설정 파일이 '{CONFIG_FILE}'에 생성되었습니다.")
+        print("파일을 열어서 원하는 항공편 정보로 수정한 후 다시 실행해주세요.\n")
+    except Exception as e:
+        logging.error(f"샘플 설정 파일 생성 실패: {e}")
+
+if __name__ == "__main__":
+    if not os.path.exists(CONFIG_FILE):
+        setup_logging()
+        create_sample_config()
+    else:
+        main()
